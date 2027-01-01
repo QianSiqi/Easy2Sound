@@ -16,7 +16,8 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.nn import functional as functional
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+from tqdm.auto import tqdm
 
 try:
     from .audio import HOP_LENGTH, N_MELS, SAMPLE_RATE, extract_features, load_audio
@@ -276,6 +277,30 @@ def cache_features(
     return output
 
 
+@torch.no_grad()
+def initialize_coarse(model, dataset, device):
+    """Fit the final linear layer to a bounded sample of real encoder states."""
+    indices = np.random.default_rng(42).permutation(len(dataset.feature_files))[:512]
+    width = model.coarse_projection[-1].in_features
+    gram = torch.zeros(width + 1, width + 1, device=device)
+    cross = torch.zeros(width + 1, N_MELS, device=device)
+    for start in range(0, len(indices), 32):
+        rows = [dataset[int(i) * dataset.samples_per_file] for i in indices[start:start+32]]
+        ids, features, weights, mel = [torch.stack(x).to(device) for x in zip(*rows)]
+        encoded, _, _ = model.encode(ids, features)
+        hidden = model.coarse_projection[:-1](encoded).flatten(0, 1)
+        x = functional.pad(hidden, (0, 1), value=1.)
+        xt = (x * (weights.flatten() > 0)[:, None]).T
+        gram += xt @ x
+        cross += xt @ mel.flatten(0, 1)
+    # Ridge regularization limits sensitivity to changes in the encoder.
+    gram.diagonal()[:-1].add_(gram[-1, -1] * 0.0005)
+    gram[-1, -1] += 1e-5
+    fit = torch.linalg.solve(gram.double(), cross.double()).float()
+    model.coarse_projection[-1].weight.copy_(fit[:-1].T)
+    model.coarse_projection[-1].bias.copy_(fit[-1])
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train Easy2Sound phone + F0 acoustic model")
     parser.add_argument("--singer", required=True, help="Directory with per-syllable WAV files")
@@ -285,6 +310,8 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--segment-frames", type=int, default=128)
     parser.add_argument("--samples-per-file", type=int, default=16)
+    parser.add_argument("--balance-language-prefix", action="store_true",
+                        help="Sample ja_/en_/yue_ files equally per epoch")
     parser.add_argument("--hidden-size", type=int, default=192)
     parser.add_argument("--num-layers", type=int, default=3)
     parser.add_argument("--phone-embedding-size", type=int, default=64)
@@ -302,7 +329,17 @@ def main() -> None:
     parser.add_argument("--device", default="auto")
     parser.add_argument("--precision", choices=("auto", "fp32", "fp16", "bf16"), default="auto")
     parser.add_argument("--cpu-threads", type=int, default=4, help="CPU thread limit for preprocessing and training")
+    parser.add_argument("--tensorboard", action="store_true", help="Write TensorBoard logs")
+    parser.add_argument("--log-dir", type=Path, default=Path("runs"), help="TensorBoard log directory relative to the working directory")
+    parser.add_argument("--init-from", type=Path, help="Fine-tune a compatible acoustic checkpoint")
+    parser.add_argument("--resume", action="store_true", help="Resume model and optimizer state from --output checkpoint")
     args = parser.parse_args()
+    if args.resume and args.init_from:
+        parser.error("--resume and --init-from cannot be combined")
+    if args.resume and not Path(args.output).is_file():
+        parser.error(f"Resume checkpoint not found: {args.output}")
+    if args.init_from and args.init_from.resolve().parent == Path(args.output).resolve().parent:
+        parser.error("Choose a separate output directory for fine-tuning")
     if args.cpu_threads < 1:
         parser.error("--cpu-threads must be at least 1")
     torch.set_num_threads(args.cpu_threads)
@@ -332,6 +369,17 @@ def main() -> None:
 
     device_str = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
     device = torch.device(device_str)
+    resume_checkpoint = None
+    start_epoch = 1
+    if args.resume:
+        resume_checkpoint = torch.load(output_path, map_location="cpu", weights_only=True)
+        if resume_checkpoint.get("phone_ids") != phone_ids:
+            raise ValueError("Resume checkpoint phone vocabulary differs from the current training data")
+        if resume_checkpoint.get("model_config") != (resume_checkpoint.get("model_config") or {}):
+            raise ValueError("Invalid checkpoint model configuration")
+        if args.epochs <= int(resume_checkpoint.get("epoch", 0)):
+            raise ValueError("--epochs must be greater than the checkpoint epoch")
+        start_epoch = int(resume_checkpoint["epoch"]) + 1
     use_cuda = device.type == "cuda"
     precision = args.precision
     if precision == "auto":
@@ -350,10 +398,18 @@ def main() -> None:
         segment_frames=args.segment_frames,
         samples_per_file=args.samples_per_file,
     )
+    sampler = None
+    if args.balance_language_prefix:
+        groups = [p.stem.split("_", 1)[0] for p in feature_files]
+        counts = {group: groups.count(group) for group in set(groups)}
+        weights = [1.0 / counts[group] for group in groups for _ in range(args.samples_per_file)]
+        sampler = WeightedRandomSampler(weights, num_samples=len(dataset), replacement=True)
+        print(f"[train] balanced language groups={counts}", flush=True)
     loader = DataLoader(
         dataset,
         batch_size=args.batch_size,
-        shuffle=True,
+        shuffle=sampler is None,
+        sampler=sampler,
         num_workers=args.num_workers,
         pin_memory=device.type == "cuda",
         drop_last=False,
@@ -391,14 +447,48 @@ def main() -> None:
             num_phones=len(phone_ids),
             phone_embedding_size=args.phone_embedding_size,
         ).to(device)
+    if args.init_from:
+        checkpoint = torch.load(args.init_from, map_location="cpu", weights_only=True)
+        state = checkpoint["model"]
+        shared = phone_ids.keys() & checkpoint["phone_ids"].keys()
+        if not shared - {"<sil>"}:
+            raise ValueError("No shared phones in initialization checkpoint")
+        for key in ("phone_embedding.weight", "phone_classifier.weight", "phone_classifier.bias"):
+            dest = model.state_dict()[key].cpu().clone()
+            for name in shared:
+                dest[phone_ids[name]] = state[key][checkpoint["phone_ids"][name]]
+            state[key] = dest
+        model.load_state_dict(state)
+        print(f"[train] initialized {len(shared)}/{len(phone_ids)} phones from {args.init_from}")
+    elif is_flow:
+        initialize_coarse(model, dataset, device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.98), fused=use_cuda)
+    if resume_checkpoint is not None:
+        if resume_checkpoint["model_config"] != model.config():
+            raise ValueError("Resume checkpoint model architecture differs from current arguments")
+        model.load_state_dict(resume_checkpoint["model"])
+        optimizer.load_state_dict(resume_checkpoint["optimizer"])
+        for state in optimizer.state.values():
+            for key, value in state.items():
+                if isinstance(value, torch.Tensor):
+                    state[key] = value.to(device)
+        start_epoch = int(resume_checkpoint["epoch"]) + 1
+        print(f"[train] resuming at epoch {start_epoch}/{args.epochs}")
 
     param_count = sum(p.numel() for p in model.parameters())
     print(f"[train] model={args.model_type} params={param_count/1e6:.2f}M pairs={len(pairs)} phones={len(phone_ids)} device={device}")
-    for epoch in range(1, args.epochs + 1):
+    writer = None
+    if args.tensorboard:
+        from torch.utils.tensorboard import SummaryWriter
+        log_path = args.log_dir / output_path.parent.name
+        writer = SummaryWriter(log_dir=str(log_path))
+        print(f"[train] TensorBoard logs: {log_path.resolve()}")
+    global_step = 0
+    for epoch in range(start_epoch, args.epochs + 1):
         model.train()
         running_loss = torch.zeros((), device=device)
-        for phone_ids_batch, features, weights, target in loader:
+        progress = tqdm(loader, desc=f"Epoch {epoch}/{args.epochs}", unit="batch", leave=False, dynamic_ncols=True)
+        for batch_index, (phone_ids_batch, features, weights, target) in enumerate(progress, 1):
             phone_ids_batch = phone_ids_batch.to(device, non_blocking=True).long()
             features = features.to(device, non_blocking=True).float()
             weights = weights.to(device, non_blocking=True).float()
@@ -425,11 +515,18 @@ def main() -> None:
                     coarse_mel_loss = weighted_frame_loss(coarse_ch_loss)
                     coarse_delta = coarse_mel[:, 1:] - coarse_mel[:, :-1]
                     target_delta = target[:, 1:] - target[:, :-1]
-                    delta_loss = functional.l1_loss(coarse_delta, target_delta)
+                    valid = weights > 0
+                    adjacent = valid[:, 1:] & valid[:, :-1]
+                    delta = functional.l1_loss(coarse_delta, target_delta, reduction="none").mean(-1)
+                    delta_loss = (delta * adjacent).sum() / adjacent.sum().clamp_min(1)
                     phone_loss = functional.cross_entropy(
-                        phone_logits.transpose(1, 2), phone_ids_batch
+                        phone_logits.transpose(1, 2), phone_ids_batch.masked_fill(~valid, -100)
                     )
-                    loss = flow_loss + 0.5 * (coarse_mel_loss + 0.5 * delta_loss) + 0.3 * phone_loss
+                    # The coarse head is also the inference starting point. Teach it
+                    # the spectrum early so short runs are usable before the flow
+                    # denoiser has fully converged, then return to the usual balance.
+                    coarse_weight = 0.5 + 1.0 * max(0.0, 1.0 - (epoch - 1) / 30.0)
+                    loss = flow_loss + coarse_weight * (coarse_mel_loss + 0.5 * delta_loss) + 0.3 * phone_loss
                 else:
                     predicted, phone_logits = model(
                         phone_ids_batch, features, return_phone_logits=True
@@ -456,14 +553,24 @@ def main() -> None:
             scaler.step(optimizer)
             scaler.update()
             running_loss += loss.detach()
+            global_step += 1
+            if writer is not None and (batch_index % 20 == 0 or batch_index == len(loader)):
+                writer.add_scalar("loss/train_step", loss.detach().item(), global_step)
+                writer.flush()
 
         epoch_loss = (running_loss / max(1, len(loader))).item()
+        progress.close()
+        if writer is not None:
+            writer.add_scalar("loss/train", epoch_loss, epoch)
+            writer.add_scalar("learning_rate", optimizer.param_groups[0]["lr"], epoch)
+            writer.flush()
         if epoch == 1 or epoch % 5 == 0 or epoch == args.epochs:
             print(f"[train] epoch {epoch:03d}/{args.epochs} loss={epoch_loss:.5f}")
-        if epoch == 1 or epoch % 10 == 0 or epoch == args.epochs:
+        if epoch % 10 == 0 or epoch == args.epochs:
             torch.save(
                 {
                     "model": model.state_dict(),
+                    "optimizer": optimizer.state_dict(),
                     "model_config": model.config(),
                     "phone_ids": phone_ids,
                     "sample_rate": SAMPLE_RATE,
@@ -492,6 +599,8 @@ def main() -> None:
         ),
         encoding="utf-8",
     )
+    if writer is not None:
+        writer.close()
     print(f"[train] checkpoint saved to {output_path}")
 
 
