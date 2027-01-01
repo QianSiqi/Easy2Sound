@@ -61,3 +61,7 @@ pub fn error(msg: &str) {
     let _ = std::io::stderr().flush();
     push_ring(line);
 }
+
+pub fn trace_sync(msg: &str) {
+    info(msg);
+}

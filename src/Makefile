@@ -1,48 +1,58 @@
-# Makefile for Easy2Sound Rust components
-# Builds easy2sound, arpabet, ch-ddy-ysq, ipa-ysq-pack, jp-ddy-ysq, resampler_cilent, server_onnx_rs
-# Output binaries are placed in current directory (src/)
-
+# Build Easy2Sound and stage a platform-specific bundle in ../release.
 CARGO   = cargo
-RM      = rm -f
 COPY    = cp -f
 TARGET  = target/release
-OUTDIR  = .
+OUTDIR  = ../release
 
-# Binary names
-BIN_ARPABET      = english_dict_lookup.exe
-BIN_CH_DDY       = ch-ddy-ysq.exe
-BIN_IPA          = ipa-ysq.exe
-BIN_JP_DDY       = jp-ddy-ysq.exe
-BIN_RESAMPLER    = resampler.exe
-BIN_SERVER_ONNX  = server_onnx_rs.exe
+ifeq ($(OS),Windows_NT)
+PLATFORM     = windows
+EXE_EXT      = .exe
+START_SCRIPT = start_e2s_studio.bat
+else
+HOST_OS := $(shell uname -s 2>/dev/null)
+ifeq ($(HOST_OS),Darwin)
+PLATFORM     = macos
+EXE_EXT      =
+START_SCRIPT = start_e2s_studio.sh
+else ifeq ($(HOST_OS),Linux)
+PLATFORM     = linux
+EXE_EXT      =
+START_SCRIPT = start_e2s_studio.sh
+else
+$(error Unsupported host OS '$(HOST_OS)'. Supported: Windows, Linux, macOS)
+endif
+endif
 
-# Easy2Sound unified suite binaries
-BIN_E2S          = e2s.exe
-BIN_READ_E2S     = read_e2s.exe
-BIN_READ_MUE2S   = read_mue2s.exe
-BIN_UST2E2S      = ust2e2s.exe
-BIN_MIDI2E2S     = midi2e2s.exe
-BIN_OTO2ROMA     = oto_hira2roma.exe
-BIN_WAVTOOL      = wavtool.exe
-BIN_MAKE_LAB     = make_lab.exe
-BIN_OTO2TG       = oto2textgrid.exe
-BIN_WEBUI        = webui.exe
+BIN_ARPABET      = english_dict_lookup$(EXE_EXT)
+BIN_CH_DDY       = ch-ddy-ysq$(EXE_EXT)
+BIN_IPA          = ipa-ysq$(EXE_EXT)
+BIN_JP_DDY       = jp-ddy-ysq$(EXE_EXT)
+BIN_RESAMPLER    = resampler$(EXE_EXT)
+BIN_E2S          = e2s$(EXE_EXT)
+BIN_READ_E2S     = read_e2s$(EXE_EXT)
+BIN_READ_MUE2S   = read_mue2s$(EXE_EXT)
+BIN_UST2E2S      = ust2e2s$(EXE_EXT)
+BIN_MIDI2E2S     = midi2e2s$(EXE_EXT)
+BIN_OTO2ROMA     = oto_hira2roma$(EXE_EXT)
+BIN_WAVTOOL      = wavtool$(EXE_EXT)
+BIN_MAKE_LAB     = make_lab$(EXE_EXT)
+BIN_OTO2TG       = oto2textgrid$(EXE_EXT)
 
-# Project directories
 DIR_E2S          = easy2sound
 DIR_ARPABET      = arpabet
 DIR_CH_DDY       = ch-ddy-ysq
 DIR_IPA          = ipa-ysq-pack
 DIR_JP_DDY       = jp-ddy-ysq
 DIR_RESAMPLER    = resampler_cilent
-DIR_SERVER_ONNX  = server_onnx_rs
-DIR_PYCACHE      = _pycache_
 
-.PHONY: all clean easy2sound arpabet ch-ddy ipa jp-ddy resampler server-onnx studio
+.PHONY: all release-dirs clean easy2sound arpabet ch-ddy ipa jp-ddy resampler studio phonemers
 
-all: easy2sound arpabet ch-ddy ipa jp-ddy resampler server-onnx
+all: easy2sound studio phonemers resampler
 
-easy2sound:
+release-dirs:
+	mkdir -p $(OUTDIR)/Phonemers $(OUTDIR)/Resamplers $(OUTDIR)/Singers
+
+easy2sound: release-dirs
 	cd $(DIR_E2S) && $(CARGO) build --release
 	$(COPY) $(DIR_E2S)/$(TARGET)/$(BIN_E2S) $(OUTDIR)/
 	$(COPY) $(DIR_E2S)/$(TARGET)/$(BIN_READ_E2S) $(OUTDIR)/
@@ -53,35 +63,37 @@ easy2sound:
 	$(COPY) $(DIR_E2S)/$(TARGET)/$(BIN_WAVTOOL) $(OUTDIR)/
 	$(COPY) $(DIR_E2S)/$(TARGET)/$(BIN_MAKE_LAB) $(OUTDIR)/
 	$(COPY) $(DIR_E2S)/$(TARGET)/$(BIN_OTO2TG) $(OUTDIR)/
-	$(COPY) $(DIR_E2S)/$(TARGET)/$(BIN_WEBUI) $(OUTDIR)/
-	$(COPY) $(DIR_E2S)/$(TARGET)/$(BIN_WEBUI) ../
+
+studio: release-dirs
+	cd e2s_studio && $(CARGO) build --release
+	$(COPY) e2s_studio/$(TARGET)/e2s_studio$(EXE_EXT) $(OUTDIR)/
+	$(COPY) $(START_SCRIPT) $(OUTDIR)/
+ifneq ($(PLATFORM),windows)
+	chmod +x $(OUTDIR)/$(START_SCRIPT)
+endif
+
+phonemers: release-dirs arpabet ch-ddy ipa jp-ddy
+	$(COPY) $(DIR_ARPABET)/$(TARGET)/$(BIN_ARPABET) $(OUTDIR)/Phonemers/
+	$(COPY) $(DIR_ARPABET)/cmudict_SPHINX_40.txt $(OUTDIR)/Phonemers/
+	$(COPY) $(DIR_CH_DDY)/$(TARGET)/$(BIN_CH_DDY) $(OUTDIR)/Phonemers/
+	$(COPY) $(DIR_IPA)/$(TARGET)/$(BIN_IPA) $(OUTDIR)/Phonemers/
+	$(COPY) $(DIR_JP_DDY)/$(TARGET)/$(BIN_JP_DDY) $(OUTDIR)/Phonemers/
 
 arpabet:
 	cd $(DIR_ARPABET) && $(CARGO) build --release
-	$(COPY) $(DIR_ARPABET)/$(TARGET)/$(BIN_ARPABET) $(OUTDIR)/
 
 ch-ddy:
 	cd $(DIR_CH_DDY) && $(CARGO) build --release
-	$(COPY) $(DIR_CH_DDY)/$(TARGET)/$(BIN_CH_DDY) $(OUTDIR)/
 
 ipa:
 	cd $(DIR_IPA) && $(CARGO) build --release
-	$(COPY) $(DIR_IPA)/$(TARGET)/$(BIN_IPA) $(OUTDIR)/
 
 jp-ddy:
 	cd $(DIR_JP_DDY) && $(CARGO) build --release
-	$(COPY) $(DIR_JP_DDY)/$(TARGET)/$(BIN_JP_DDY) $(OUTDIR)/
 
-resampler:
+resampler: release-dirs
 	cd $(DIR_RESAMPLER) && $(CARGO) build --release
-	$(COPY) $(DIR_RESAMPLER)/$(TARGET)/$(BIN_RESAMPLER) $(OUTDIR)/
-
-server-onnx:
-	cd $(DIR_SERVER_ONNX) && $(CARGO) build --release
-	$(COPY) $(DIR_SERVER_ONNX)/$(TARGET)/$(BIN_SERVER_ONNX) $(OUTDIR)/
-
-studio:
-	cd e2s_studio && $(CARGO) build --release
+	$(COPY) $(DIR_RESAMPLER)/$(TARGET)/$(BIN_RESAMPLER) $(OUTDIR)/Resamplers/
 
 clean:
 	cd $(DIR_E2S) && $(CARGO) clean
@@ -90,21 +102,5 @@ clean:
 	cd $(DIR_IPA) && $(CARGO) clean
 	cd $(DIR_JP_DDY) && $(CARGO) clean
 	cd $(DIR_RESAMPLER) && $(CARGO) clean
-	cd $(DIR_SERVER_ONNX) && $(CARGO) clean
 	cd e2s_studio && $(CARGO) clean
-	-$(RM) $(OUTDIR)/$(BIN_E2S)
-	-$(RM) $(OUTDIR)/$(BIN_READ_E2S)
-	-$(RM) $(OUTDIR)/$(BIN_READ_MUE2S)
-	-$(RM) $(OUTDIR)/$(BIN_UST2E2S)
-	-$(RM) $(OUTDIR)/$(BIN_MIDI2E2S)
-	-$(RM) $(OUTDIR)/$(BIN_OTO2ROMA)
-	-$(RM) $(OUTDIR)/$(BIN_WAVTOOL)
-	-$(RM) $(OUTDIR)/$(BIN_MAKE_LAB)
-	-$(RM) $(OUTDIR)/$(BIN_OTO2TG)
-	-$(RM) $(OUTDIR)/$(BIN_ARPABET)
-	-$(RM) $(OUTDIR)/$(BIN_CH_DDY)
-	-$(RM) $(OUTDIR)/$(BIN_IPA)
-	-$(RM) $(OUTDIR)/$(BIN_JP_DDY)
-	-$(RM) $(OUTDIR)/$(BIN_RESAMPLER)
-	-$(RM) $(OUTDIR)/$(BIN_SERVER_ONNX)
-	-$(RM) $(OUTDIR)/$(DIR_PYCACHE)
+	@echo "Build caches cleaned. release voicebank/model folders were preserved."

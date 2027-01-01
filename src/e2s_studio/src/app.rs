@@ -3,7 +3,7 @@
 //         -> Flat Right Inspector (DSP | Note | Sys) -> Bottom Waveform Strip
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -23,12 +23,13 @@ use crate::midi::import_midi;
 use crate::paramlane::ParamLaneState;
 use crate::phonemizer::resolve_track_notes;
 use crate::pianoroll::{compute_follow_scroll_x, FollowMode, PianoRollState, ToolMode};
-use crate::project::{midi_to_name, track_accent_color, Note, PitchPoint, Project};
+use crate::project::{is_sil_note, midi_to_name, track_accent_color, Note, PitchPoint, Project};
 use crate::synth::{
     build_track_render_plans, split_color_spec, AudioTrackMixItem, SynthEvent, SynthRequest,
     SynthWorker, TrackSynthPlan,
 };
-use crate::tracks_panel::ArrangementState;
+use crate::synth::AUDIO_TRACK_KEY_BIT;
+use crate::tracks_panel::{ArrTool, ArrangementState};
 use crate::voicebank::{default_voicebank_dirs, scan_voicebanks, Voicebank, VoicebankSummary};
 
 // ── Matte Charcoal-Graphite DAW Palette (Cubase / SynthV Studio 2 / Ableton inspired) ──
@@ -62,13 +63,32 @@ enum EngineLoadMsg {
     Failed(String),
 }
 
+
+struct NeuralPhrase {
+    start_ms: f32,
+    end_ms: f32,
+    notes: Vec<easy2sound::e2s::Note>,
+}
+
+enum NeuralTrackEvent {
+    Started { job_id: u64, sample_rate: usize, total_ms: f32, phrase_count: usize, auto_play: bool },
+    RenderingPhrase { job_id: u64, index: usize, total: usize },
+    PhonemesResolved { job_id: u64, updates: Vec<(u64, String)> },
+    PhraseReady { job_id: u64, index: usize, start_ms: f32, end_ms: f32, pcm: Vec<f32> },
+    Exported { job_id: u64, result: Result<PathBuf, String> },
+    Done { job_id: u64, cancelled: bool },
+    Failed { job_id: u64, message: String },
+}
+
 pub struct StudioApp {
     project: Project,
+    saved_project: Option<Project>,
+    project_path: Option<PathBuf>,
+    show_exit_prompt: bool,
+    allow_close_without_save: bool,
     undo_stack: Vec<Project>,
     redo_stack: Vec<Project>,
-    current_project_path: Option<PathBuf>,
 
-    voicebank_dirs: Vec<PathBuf>,
     voicebanks: Vec<VoicebankSummary>,
     loaded_vbs: HashMap<PathBuf, Arc<Voicebank>>,
 
@@ -108,6 +128,21 @@ pub struct StudioApp {
     loading_audio: HashSet<PathBuf>,
     audio_decode_tx: Sender<(PathBuf, Result<DecodedAudio, String>)>,
     audio_decode_rx: Receiver<(PathBuf, Result<DecodedAudio, String>)>,
+    acoustic_model_dir: Option<PathBuf>,
+    acoustic_models: Vec<(String, PathBuf)>,
+    vocoder_path: Option<PathBuf>,
+    phonemer_path: Option<PathBuf>,
+    neural_rx: Option<Receiver<Result<(Vec<f32>, usize, PathBuf, u16), String>>>,
+    neural_rendering: bool,
+    neural_track_rx: Option<Receiver<NeuralTrackEvent>>,
+    neural_track_rendering: bool,
+    neural_track_cancel: Option<Arc<AtomicBool>>,
+    neural_track_job: u64,
+    neural_track_auto_play: bool,
+    neural_stream_started: bool,
+    neural_stream_cursor_ms: f32,
+    neural_stream_total_ms: f32,
+    neural_track_progress: (usize, usize),
 
     playhead_ms: f32,
     follow_mode: FollowMode,
@@ -453,6 +488,20 @@ fn tool_icon_btn(ui: &mut egui::Ui, tool: ToolMode, active: bool) -> egui::Respo
                 .collect();
             p.add(egui::Shape::line(pts, Stroke::new(2.0_f32, fg)));
         }
+        ToolMode::Split => {
+            p.line_segment(
+                [Pos2::new(c.x - 6.0, c.y + 6.0), Pos2::new(c.x + 6.0, c.y - 6.0)],
+                Stroke::new(2.0_f32, fg),
+            );
+            p.line_segment(
+                [Pos2::new(c.x - 5.0, c.y - 6.0), Pos2::new(c.x - 1.0, c.y - 2.0)],
+                Stroke::new(1.5_f32, fg),
+            );
+            p.line_segment(
+                [Pos2::new(c.x + 1.0, c.y + 2.0), Pos2::new(c.x + 5.0, c.y + 6.0)],
+                Stroke::new(1.5_f32, fg),
+            );
+        }
     }
     resp
 }
@@ -509,27 +558,257 @@ fn format_timecode(ms: f32) -> String {
     format!("{m:02}:{s:04.1}")
 }
 
+fn discover_acoustic_models() -> Vec<(String, PathBuf)> {
+    let mut roots = Vec::new();
+    let mut add_ancestors = |start: &Path| {
+        for dir in start.ancestors() {
+            roots.push(dir.join("Singers"));
+            roots.push(dir.join("checkpoints"));
+            roots.push(dir.join("src").join("checkpoints"));
+            roots.push(dir.join("release").join("Singers"));
+        }
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            add_ancestors(dir);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        add_ancestors(&cwd);
+    }
+
+    let mut models = Vec::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let dirs = if root.join("model_meta.json").is_file() || root.join("onnx").join("model_meta.json").is_file() {
+            vec![root.clone()]
+        } else {
+            std::fs::read_dir(&root).ok().into_iter().flatten()
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect()
+        };
+        for path in dirs {
+            let has_meta = path.join("model_meta.json").is_file() || path.join("onnx").join("model_meta.json").is_file();
+            if !has_meta || models.iter().any(|(_, existing)| existing == &path) {
+                continue;
+            }
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Acoustic model".into());
+            models.push((name, path));
+        }
+    }
+    models
+}
+
+fn executable_dir_candidates() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.extend(parent.ancestors().map(Path::to_path_buf));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.extend(cwd.ancestors().map(Path::to_path_buf));
+    }
+    dirs
+}
+
+fn default_vocoder_path() -> Option<PathBuf> {
+    let folder = "pc_nsf_hifigan_44.1k_hop512_128bin_2025.02";
+    executable_dir_candidates().into_iter()
+        .map(|dir| dir.join(folder).join("model.onnx"))
+        .find(|path| path.is_file())
+}
+
+fn discover_phonemers() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for dir in executable_dir_candidates() {
+        let phonemer_dir = dir.join("Phonemers");
+        let Ok(entries) = std::fs::read_dir(phonemer_dir) else { continue; };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                && !found.contains(&path)
+            {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+fn default_phonemer_path() -> Option<PathBuf> {
+    let phonemers = discover_phonemers();
+    ["jp-ddy-ysq.exe", "ipa-ysq.exe", "english_dict_lookup.exe", "ch-ddy-ysq.exe"]
+        .iter()
+        .find_map(|name| phonemers.iter().find(|path| path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name))).cloned())
+}
+
+fn executable_cache_file(prefix: &str) -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("获取程序目录失败: {e}"))?;
+    let exe_dir = exe.parent().ok_or_else(|| "无法确定程序目录".to_string())?;
+    let cache_dir = exe_dir.join("cache");
+    std::fs::create_dir_all(&cache_dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
+    Ok(cache_dir.join(format!("{prefix}_{}.e2s", std::process::id())))
+}
+
+fn parse_e2s_with_phonemer(
+    input: &std::path::Path,
+    phonemer: Option<&std::path::Path>,
+) -> Result<easy2sound::e2s::E2sProject, String> {
+    let Some(phonemer) = phonemer else {
+        return easy2sound::e2s::parse_e2s_file(input).map_err(|e| format!("读取 .e2s 失败: {e}"));
+    };
+    if !phonemer.is_file() {
+        return Err(format!("phonemer 不存在: {}", phonemer.display()));
+    }
+    let temp = executable_cache_file("phonemer_render")?;
+    let text = std::fs::read_to_string(input).map_err(|e| format!("读取待处理 .e2s 失败: {e}"))?;
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let mut note_number = 0usize;
+    for line in &mut lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with("[#") && trimmed.ends_with("]:") {
+            note_number += 1;
+            *line = format!("{note_number}:");
+        }
+    }
+    let phonemer_header = format!("phonemer={}", phonemer.file_name().unwrap_or_default().to_string_lossy());
+    if let Some(idx) = lines.iter().position(|line| line.trim().starts_with("phonemer=")) {
+        lines[idx] = phonemer_header;
+    } else {
+        let insert_at = lines.iter().position(|line| line.trim().ends_with(':') && !line.contains('=')).unwrap_or(lines.len());
+        lines.insert(insert_at, phonemer_header);
+    }
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if let Some(lyric) = trimmed.strip_prefix("lyric=") {
+            let mut end = i + 1;
+            while end < lines.len() {
+                let candidate = lines[end].trim();
+                if candidate.ends_with(':') && !candidate.contains('=') { break; }
+                end += 1;
+            }
+            if let Some(phone_idx) = (i + 1..end).find(|&idx| lines[idx].trim().starts_with("phoneme=")) {
+                if lines[phone_idx].trim() == "phoneme=" {
+                    lines[phone_idx] = format!("phoneme={lyric}");
+                }
+            } else {
+                lines.insert(i + 1, format!("phoneme={lyric}"));
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    std::fs::write(&temp, lines.join("\n")).map_err(|e| format!("写入 Phonemer 缓存失败: {e}"))?;
+    let mut command = std::process::Command::new(phonemer);
+    command
+        .arg(&temp)
+        .current_dir(phonemer.parent().unwrap_or_else(|| std::path::Path::new(".")));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let status = command
+        .status()
+        .map_err(|e| format!("启动 phonemer 失败: {e}"));
+    let result = match status {
+        Ok(s) if s.success() => {
+            let mut score = easy2sound::e2s::parse_e2s_file(&temp)
+                .map_err(|e| format!("读取 phonemer 输出失败: {e}"))?;
+            let restore_sustain = |notes: &mut [easy2sound::e2s::Note]| {
+                for note in notes {
+                    if matches!(note.lyric.trim(), "-" | "+" | "ー" | "—" | "~" | "～") {
+                        note.phoneme = note.lyric.trim().to_string();
+                    }
+                }
+            };
+            restore_sustain(&mut score.notes);
+            for track in &mut score.tracks { restore_sustain(&mut track.notes); }
+            Ok(score)
+        },
+        Ok(s) => Err(format!("phonemer 退出码: {s}")),
+        Err(e) => Err(e),
+    };
+    result
+}
+
+/// Convert UST/MIDI into a temporary native E2S beside the running executable,
+/// then load that file through the regular E2S project importer.
+fn import_score_via_cache(path: &Path) -> Result<Project, String> {
+    let stem = path.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default();
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis()).unwrap_or_default();
+    let exe_dir = std::env::current_exe().map_err(|e| format!("获取程序目录失败: {e}"))?
+        .parent().ok_or_else(|| "无法确定程序目录".to_string())?.to_path_buf();
+    let cache_dir = exe_dir.join("cache");
+    std::fs::create_dir_all(&cache_dir).map_err(|e| format!("创建导入缓存目录失败: {e}"))?;
+    let cached_e2s = cache_dir.join(format!("import_{}_{}_{}.e2s", stem, std::process::id(), nonce));
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "ust" => {
+            let converted = easy2sound::ust::parse_ust_to_e2s(path)
+                .map_err(|e| format!("转换 UST 失败: {e}"))?;
+            easy2sound::e2s::write_e2s_file(&cached_e2s, &converted)
+                .map_err(|e| format!("写入 UST 转换缓存失败: {e}"))?;
+        }
+        "mid" | "midi" => {
+            let converted = import_midi(path)?;
+            converted.save_e2s(&cached_e2s)?;
+        }
+        _ => return Err(format!("不支持的音符文件格式: .{ext}")),
+    }
+    let mut project = Project::import_e2s(&cached_e2s)?;
+    project.name = stem.into_owned();
+    Ok(project)
+}
+
 impl StudioApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_cjk_fonts(&cc.egui_ctx);
         apply_studio_theme(&cc.egui_ctx);
 
-        let mut project = Project::demo_melody();
+        let prefs = load_prefs();
+        let acoustic_models = discover_acoustic_models();
+        let preferred_model = prefs.acoustic_model_dir.as_deref().map(PathBuf::from)
+            .filter(|path| path.is_dir())
+            .and_then(|path| acoustic_models.iter().find(|(_, candidate)| candidate == &path).cloned())
+            .or_else(|| acoustic_models.iter().find(|(name, _)| name == "teto_roma_vcv-TIFA").cloned())
+            .or_else(|| acoustic_models.first().cloned());
+        let default_model_dir = preferred_model.as_ref().map(|(_, path)| path.clone());
+        let default_vocoder = prefs.vocoder_path.as_deref().map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .or_else(default_vocoder_path);
+        let default_phonemer = prefs.phonemer_path.as_deref().map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .or_else(default_phonemer_path);
+
+        let mut project = Project::empty();
         let voicebank_dirs = default_voicebank_dirs();
         let voicebanks = scan_voicebanks(&voicebank_dirs);
         let mut loaded_vbs: HashMap<PathBuf, Arc<Voicebank>> = HashMap::new();
-
-        let preferred_idx = voicebanks
-            .iter()
-            .position(|v| v.name.contains("闇音レンリ") || v.name.contains("レンリ"))
-            .or_else(|| if voicebanks.is_empty() { None } else { Some(0) });
         let mut init_status = "No voicebank — File > Add VB Dir".to_string();
-        if let Some(i) = preferred_idx {
-            let sum = &voicebanks[i];
-            if let Ok(vb) = Voicebank::load(&sum.root_dir) {
-                init_status = format!("Loaded {} ({} oto) · Init engine...", vb.name, vb.entries.len());
-                project.active_track_mut().singer_name = vb.name.clone();
-                loaded_vbs.insert(sum.root_dir.clone(), Arc::new(vb));
+        if let Some((model_name, _)) = &preferred_model {
+            project.active_track_mut().singer_name = model_name.clone();
+            init_status = format!("AI voicebank: {model_name} · Init engine...");
+        } else {
+            let preferred_idx = voicebanks
+                .iter()
+                .position(|v| v.name.contains("闇音レンリ") || v.name.contains("レンリ"))
+                .or_else(|| if voicebanks.is_empty() { None } else { Some(0) });
+            if let Some(i) = preferred_idx {
+                let sum = &voicebanks[i];
+                if let Ok(vb) = Voicebank::load(&sum.root_dir) {
+                    init_status = format!("Loaded {} ({} oto) · Init engine...", vb.name, vb.entries.len());
+                    project.active_track_mut().singer_name = vb.name.clone();
+                    loaded_vbs.insert(sum.root_dir.clone(), Arc::new(vb));
+                }
             }
         }
 
@@ -553,15 +832,16 @@ impl StudioApp {
         let mut piano = PianoRollState::default();
         piano.center_on_notes(&project);
 
-        let prefs = load_prefs();
         let custom_portrait_path = prefs.custom_portrait_path.as_deref().map(PathBuf::from);
         let (audio_decode_tx, audio_decode_rx) = mpsc::channel();
         Self {
             project,
+            saved_project: None,
+            project_path: None,
+            show_exit_prompt: false,
+            allow_close_without_save: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            current_project_path: None,
-            voicebank_dirs,
             voicebanks,
             loaded_vbs,
             engine: None,
@@ -595,6 +875,21 @@ impl StudioApp {
             loading_audio: HashSet::new(),
             audio_decode_tx,
             audio_decode_rx,
+            acoustic_model_dir: default_model_dir,
+            acoustic_models,
+            vocoder_path: default_vocoder,
+            phonemer_path: default_phonemer,
+            neural_rx: None,
+            neural_rendering: false,
+            neural_track_rx: None,
+            neural_track_rendering: false,
+            neural_track_cancel: None,
+            neural_track_job: 0,
+            neural_track_auto_play: false,
+            neural_stream_started: false,
+            neural_stream_cursor_ms: 0.0,
+            neural_stream_total_ms: 0.0,
+            neural_track_progress: (0, 0),
             playhead_ms: 0.0,
             follow_mode: FollowMode::SmoothCenter,
             follow_paused_by_user: false,
@@ -643,6 +938,9 @@ impl StudioApp {
     }
 
     fn match_vb_idx_for_name(&self, singer_name: &str) -> Option<usize> {
+        if self.acoustic_models.iter().any(|(name, _)| name == singer_name) {
+            return None;
+        }
         if singer_name.is_empty() {
             return if self.voicebanks.is_empty() { None } else { Some(0) };
         }
@@ -834,7 +1132,223 @@ impl StudioApp {
         );
     }
 
-    fn trigger_render(&mut self, only_selected: bool, auto_play: bool, export_path: Option<PathBuf>) {
+    fn trigger_ai_track_render(&mut self, track_idx: usize, only_selected: bool, auto_play: bool, export_path: Option<PathBuf>, ctx: &egui::Context) {
+        let Some(track) = self.project.tracks.get(track_idx) else { return; };
+        let singer = track.singer_name.clone();
+        let Some((_, model_dir)) = self.acoustic_models.iter().find(|(name, _)| name == &singer).cloned() else {
+            self.status_msg = "Selected AI voicebank was not found".into();
+            return;
+        };
+        let Some(vocoder_path) = self.vocoder_path.clone() else {
+            self.status_msg = "Choose the HiFi-GAN vocoder ONNX file in System settings first".into();
+            return;
+        };
+        let phonemer_path = self.phonemer_path.clone().or_else(default_phonemer_path);
+        let bpm = self.project.bpm.max(20.0);
+        let resolution = self.project.resolution.max(1);
+        let track_pitch_curve = track.pitch_curve.clone();
+        let selected: HashSet<u64> = self.piano.selected.iter().copied().collect();
+        let mut ordered: Vec<Note> = track.notes.iter()
+            .filter(|note| !only_selected || selected.contains(&note.id))
+            .cloned()
+            .collect();
+        ordered.sort_by_key(|n| (n.pos_tick, n.id));
+
+        // Build an E2S score so the configured phonemer can resolve lyrics before inference.
+        // Gaps become explicit sil notes and remain at their original positions in the final render.
+        let mut input_notes = Vec::new();
+        let mut input_note_ids = Vec::new();
+        let mut input_manual_phonemes = Vec::new();
+        let mut cursor_tick = 0i64;
+        let mut total_end_tick = 0i64;
+        for note in ordered {
+            let pos = note.pos_tick.max(0);
+            let dur = note.dur_tick.max(1);
+            if pos > cursor_tick {
+                let mut silence = easy2sound::e2s::Note::default();
+                silence.pitch = "C4".into();
+                silence.note_num = Some(60);
+                silence.length = (((pos - cursor_tick) as f64 * 480.0 / resolution as f64).round() as i32).max(1);
+                silence.lyric = "sil".into();
+                silence.phoneme = "sil".into();
+                input_notes.push(silence);
+                input_note_ids.push(None);
+                input_manual_phonemes.push(None);
+            }
+            let mut e2s_note = easy2sound::e2s::Note::default();
+            e2s_note.pitch = midi_to_name(note.tone);
+            e2s_note.note_num = Some(note.tone);
+            e2s_note.length = ((dur as f64 * 480.0 / resolution as f64).round() as i32).max(1);
+            e2s_note.lyric = note.lyric.clone();
+            e2s_note.phoneme = if note.phoneme.trim().is_empty() { note.lyric.clone() } else { note.phoneme.clone() };
+            e2s_note.velocity = note.velocity.round().clamp(1.0, 200.0) as i32;
+            e2s_note.volume = note.dynamics.clamp(0.0, 200.0);
+            e2s_note.breath = (note.breath_hb - 100.0).clamp(0.0, 100.0);
+            e2s_note.tension = note.tension_ht.clamp(-100.0, 100.0);
+            e2s_note.gender = note.gender_g.clamp(-100.0, 100.0);
+            if note.vibrato.end_pct > note.vibrato.start_pct {
+                e2s_note.vibrato = format!("{:.2},{:.2},{:.3},{:.2},{:.2},{:.2},{:.2}",
+                    note.vibrato.start_pct, note.vibrato.end_pct, note.vibrato.frequency_hz, note.vibrato.depth_cents,
+                    note.vibrato.fade_in_pct, note.vibrato.fade_out_pct, note.vibrato.shift_pct);
+            }
+            let mut pitch_points: Vec<(f32, f32)> = note.pitch_points.iter()
+                .filter(|point| point.y_cents.abs() > 0.5)
+                .map(|point| (point.x_ms * bpm * resolution as f32 / 60000.0, point.y_cents))
+                .collect();
+            for (&tick, &cents) in track_pitch_curve.range(pos..=(pos + dur)) {
+                if cents.abs() > 0.5 {
+                    let relative_tick = tick - pos;
+                    pitch_points.push((relative_tick as f32, cents));
+                }
+            }
+            pitch_points.sort_by(|a, b| a.0.total_cmp(&b.0));
+            pitch_points.dedup_by(|a, b| (a.0 - b.0).abs() < 0.01);
+            if !pitch_points.is_empty() {
+                e2s_note.pt_x = pitch_points.iter().map(|(x, _)| format!("{x:.2}")).collect::<Vec<_>>().join(",");
+                e2s_note.pt_y = pitch_points.iter().map(|(_, y)| format!("{y:+.2}")).collect::<Vec<_>>().join(",");
+            }
+            input_notes.push(e2s_note);
+            input_note_ids.push(Some(note.id));
+            let phoneme_is_manual = !note.phoneme.trim().is_empty()
+                && !note.phoneme.trim().eq_ignore_ascii_case(note.lyric.trim());
+            input_manual_phonemes.push(phoneme_is_manual.then(|| note.phoneme.clone()));
+            cursor_tick = (pos + dur).max(cursor_tick);
+            total_end_tick = total_end_tick.max(pos + dur);
+        }
+        if input_notes.is_empty() {
+            self.status_msg = "The selected AI track has no notes to render".into();
+            return;
+        }
+        let total_ms = total_end_tick as f32 * 60000.0 / (bpm * resolution as f32);
+        let track_gain = 10.0f32.powf(track.volume_db / 20.0).clamp(0.0, 4.0);
+
+        if let Some(cancel) = self.neural_track_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if auto_play {
+            self.audio.stop();
+        }
+        self.neural_track_job = self.neural_track_job.wrapping_add(1);
+        let job_id = self.neural_track_job;
+        let playhead_ms = if auto_play { self.playhead_ms.clamp(0.0, total_ms) } else { 0.0 };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.neural_track_cancel = Some(Arc::clone(&cancel));
+        let (tx, rx) = mpsc::channel();
+        self.neural_track_rx = Some(rx);
+        self.neural_track_rendering = true;
+        self.neural_track_auto_play = auto_play;
+        self.neural_stream_started = false;
+        self.neural_stream_cursor_ms = playhead_ms;
+        self.neural_stream_total_ms = total_ms;
+        self.neural_track_progress = (0, 0);
+        self.status_msg = if let Some(path) = &export_path {
+            format!("Rendering full AI track to {}", path.display())
+        } else {
+            "正在渲染 AI 语音…".into()
+        };
+        let ctx = ctx.clone();
+        let spawn_result = std::thread::Builder::new().name("e2s-ai-track-render".into()).spawn(move || {
+            let result = (|| -> Result<(), String> {
+                let temp = executable_cache_file("ai_render")?;
+                let mut score_in = easy2sound::e2s::E2sProject::default();
+                score_in.tempo = bpm;
+                score_in.notes = input_notes;
+                easy2sound::e2s::write_e2s_file(&temp, &score_in).map_err(|e| format!("写入临时 AI 乐谱失败: {e}"))?;
+                let score = parse_e2s_with_phonemer(&temp, phonemer_path.as_deref());
+                let mut score = score?;
+                for (note, manual) in score.notes.iter_mut().zip(&input_manual_phonemes) {
+                    if let Some(manual) = manual {
+                        note.phoneme = manual.clone();
+                    }
+                }
+                if phonemer_path.is_some() {
+                    let updates = input_note_ids.iter().copied().zip(score.notes.iter())
+                        .filter_map(|(id, note)| id.map(|id| (id, note.phoneme.clone())))
+                        .collect();
+                    let _ = tx.send(NeuralTrackEvent::PhonemesResolved { job_id, updates });
+                }
+
+                let mut phrases: Vec<NeuralPhrase> = Vec::new();
+                let mut phrase_notes = Vec::new();
+                let mut timeline_ms = 0.0f32;
+                let mut phrase_start_ms = 0.0f32;
+                for note in score.notes {
+                    let dur_ms = easy2sound::e2s::ticks_to_ms(note.length.max(1) as f32, bpm);
+                    let lyric = if note.phoneme.trim().is_empty() { note.lyric.trim() } else { note.phoneme.trim() };
+                    let is_sil = matches!(lyric.to_ascii_lowercase().as_str(), "sil" | "<sil>");
+                    if is_sil {
+                        if !phrase_notes.is_empty() {
+                            phrases.push(NeuralPhrase { start_ms: phrase_start_ms, end_ms: timeline_ms, notes: std::mem::take(&mut phrase_notes) });
+                        }
+                        timeline_ms += dur_ms;
+                        phrase_start_ms = timeline_ms;
+                        continue;
+                    }
+                    if phrase_notes.is_empty() {
+                        phrase_start_ms = timeline_ms;
+                    }
+                    phrase_notes.push(note);
+                    timeline_ms += dur_ms;
+                }
+                if !phrase_notes.is_empty() {
+                    phrases.push(NeuralPhrase { start_ms: phrase_start_ms, end_ms: timeline_ms, notes: phrase_notes });
+                }
+                if phrases.is_empty() {
+                    return Err("AI phonemizer produced no voiced phrases; check the selected phonemer and lyrics".into());
+                }
+                let total_ms = timeline_ms.max(total_ms);
+                let renderer = easy2sound::renderer::Renderer::new(&model_dir, &vocoder_path, true)?;
+                let sr = renderer.neural.sample_rate;
+                let _ = tx.send(NeuralTrackEvent::Started { job_id, sample_rate: sr, total_ms, phrase_count: phrases.len(), auto_play });
+                let mut full_pcm = if export_path.is_some() { vec![0.0f32; (total_ms * sr as f32 / 1000.0).ceil() as usize] } else { Vec::new() };
+                for (idx, phrase) in phrases.iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) { break; }
+                    let _ = tx.send(NeuralTrackEvent::RenderingPhrase { job_id, index: idx, total: phrases.len() });
+                    ctx.request_repaint();
+                    let mut pcm = renderer.render_notes(&phrase.notes, bpm)?;
+                    let phrase_frames = ((phrase.end_ms - phrase.start_ms).max(0.0) * sr as f32 / 1000.0).ceil() as usize;
+                    pcm.truncate(phrase_frames.min(pcm.len()));
+                    for sample in &mut pcm { *sample *= track_gain; }
+                    if export_path.is_some() {
+                        let start = (phrase.start_ms.max(0.0) * sr as f32 / 1000.0).round() as usize;
+                        let copy_len = pcm.len().min(full_pcm.len().saturating_sub(start));
+                        if copy_len > 0 { full_pcm[start..start + copy_len].copy_from_slice(&pcm[..copy_len]); }
+                    } else {
+                        let _ = tx.send(NeuralTrackEvent::PhraseReady { job_id, index: idx, start_ms: phrase.start_ms, end_ms: phrase.end_ms, pcm });
+                    }
+                    ctx.request_repaint();
+                }
+                if let Some(path) = export_path {
+                    if !cancel.load(Ordering::Relaxed) {
+                        easy2sound::audio::save_wav_16(&path, &full_pcm, sr as u32).map_err(|e| format!("保存完整 WAV 失败: {e}"))?;
+                        let _ = tx.send(NeuralTrackEvent::Exported { job_id, result: Ok(path) });
+                    }
+                }
+                let cancelled = cancel.load(Ordering::Relaxed);
+                let _ = tx.send(NeuralTrackEvent::Done { job_id, cancelled });
+                Ok(())
+            })();
+            if let Err(message) = result {
+                let _ = tx.send(NeuralTrackEvent::Failed { job_id, message });
+            }
+            ctx.request_repaint();
+        });
+        if spawn_result.is_err() {
+            self.neural_track_rendering = false;
+            self.neural_track_rx = None;
+            self.neural_track_cancel = None;
+            self.status_msg = "Could not start the AI rendering worker".into();
+        }
+    }
+
+    fn trigger_render(&mut self, only_selected: bool, auto_play: bool, export_path: Option<PathBuf>, ctx: &egui::Context) {
+        let active_track = self.project.active_track;
+        if self.project.tracks.get(active_track).is_some_and(|track| {
+            self.acoustic_models.iter().any(|(name, _)| name == &track.singer_name)
+        }) {
+            self.trigger_ai_track_render(active_track, only_selected, auto_play, export_path, ctx);
+            return;
+        }
         let Some(engine) = &self.engine else {
             self.status_msg = "Engine loading...".into();
             return;
@@ -867,7 +1381,7 @@ impl StudioApp {
                 total_notes = plans.len();
                 let t = &self.project.tracks[t_idx];
                 let gain = 10.0f32.powf(t.volume_db / 20.0);
-                track_plans.push(TrackSynthPlan { plans, gain, pan: t.pan });
+                track_plans.push(TrackSynthPlan { track_key: t_idx as u64, plans, gain, pan: t.pan });
             }
         } else {
             let any_solo = self.project.tracks.iter().any(|t| t.solo)
@@ -893,7 +1407,7 @@ impl StudioApp {
                     total_notes += plans.len();
                     let t = &self.project.tracks[t_idx];
                     let gain = 10.0f32.powf(t.volume_db / 20.0);
-                    track_plans.push(TrackSynthPlan { plans, gain, pan: t.pan });
+                    track_plans.push(TrackSynthPlan { track_key: t_idx as u64, plans, gain, pan: t.pan });
                 }
             }
         }
@@ -915,6 +1429,7 @@ impl StudioApp {
                     let end_ms = at.offset_ms.max(0.0) + aud.duration_ms;
                     max_end_ms = max_end_ms.max(end_ms);
                     audio_items.push(AudioTrackMixItem {
+                        track_key: AUDIO_TRACK_KEY_BIT | at.id,
                         pcm_stereo: Arc::clone(&aud.pcm_stereo),
                         offset_ms: at.offset_ms.max(0.0),
                         gain,
@@ -983,7 +1498,88 @@ impl StudioApp {
                 .map(|p| p.to_string_lossy().into_owned()),
             portrait_opacity: self.portrait_opacity,
             portrait_scale: self.portrait_scale,
+            acoustic_model_dir: self.acoustic_model_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            vocoder_path: self.vocoder_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            phonemer_path: self.phonemer_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
         });
+    }
+
+    fn start_neural_render(&mut self, input: PathBuf, output: PathBuf, ctx: &egui::Context) {
+        let Some(model_dir) = self.acoustic_model_dir.clone() else {
+            self.status_msg = "Choose an acoustic model folder in System settings first".into();
+            return;
+        };
+        let Some(vocoder_path) = self.vocoder_path.clone() else {
+            self.status_msg = "Choose the HiFi-GAN vocoder ONNX file in System settings first".into();
+            return;
+        };
+        let phonemer_path = self.phonemer_path.clone().or_else(default_phonemer_path);
+        if self.neural_rendering {
+            self.status_msg = "Neural render is already running".into();
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.neural_rx = Some(rx);
+        self.neural_rendering = true;
+        self.status_msg = format!("Loading acoustic model for {}", input.display());
+        let ctx = ctx.clone();
+        std::thread::Builder::new().name("e2s-neural-render".into()).spawn(move || {
+            let result = (|| -> Result<(Vec<f32>, usize, PathBuf, u16), String> {
+                let renderer = easy2sound::renderer::Renderer::new(&model_dir, &vocoder_path, true)?;
+                let is_mue = input.extension().is_some_and(|e| e.eq_ignore_ascii_case("mue2s"));
+                let (pcm, channels) = if is_mue {
+                    let tracks = easy2sound::mue2s::parse_mue2s(&input).map_err(|e| format!("读取 .mue2s 失败: {e}"))?;
+                    if tracks.is_empty() { return Err(".mue2s 中没有音轨".into()); }
+                    let mut rendered = Vec::with_capacity(tracks.len());
+                    let mut max_len = 0usize;
+                    for track in tracks {
+                        let score = parse_e2s_with_phonemer(&track.file, phonemer_path.as_deref())?;
+                        let samples = renderer.render_notes(&score.notes, score.tempo)?;
+                        max_len = max_len.max(samples.len());
+                        rendered.push((samples, track.volume, 0.0f32));
+                    }
+                    let mut mixed = vec![[0.0f32; 2]; max_len];
+                    for (samples, volume, pan) in rendered { let l = volume * (1.0 - pan).sqrt() * 0.7071; let r = volume * (1.0 + pan).sqrt() * 0.7071; for (dst, src) in mixed.iter_mut().zip(samples) { dst[0] += src * l; dst[1] += src * r; } }
+                    (mixed.into_iter().flatten().collect(), 2)
+                } else {
+                    let project = parse_e2s_with_phonemer(&input, phonemer_path.as_deref())?;
+                    if project.tracks.is_empty() {
+                        (renderer.render_notes(&project.notes, project.tempo)?, 1)
+                    } else {
+                        let any_solo = project.tracks.iter().any(|t| t.solo);
+                        let mut rendered = Vec::new();
+                        let mut max_len = 0usize;
+                        for track in project.tracks.iter().filter(|t| !t.mute && (!any_solo || t.solo)) {
+                            let samples = if let Some(file) = &track.file {
+                                let path = if file.is_absolute() { file.clone() } else { input.parent().unwrap_or(std::path::Path::new(".")).join(file) };
+                                let (audio, sr) = easy2sound::audio::load_wav_mono(&path).map_err(|e| format!("读取音轨 {} 失败: {e}", path.display()))?;
+                                if sr != renderer.neural.sample_rate as u32 { return Err(format!("音轨采样率 {sr} 与渲染器不一致")); }
+                                audio
+                            } else {
+                                renderer.render_notes(&track.notes, project.tempo)?
+                            };
+                            let start = (track.offset_ms.max(0.0) * renderer.neural.sample_rate as f32 / 1000.0) as usize;
+                            max_len = max_len.max(start + samples.len());
+                            rendered.push((samples, start, track.volume, track.pan));
+                        }
+                        let mut mixed = vec![[0.0f32; 2]; max_len];
+                        for (samples, start, volume, pan) in rendered { let l = volume * (1.0 - pan.clamp(-1.0, 1.0)).sqrt() * 0.7071; let r = volume * (1.0 + pan.clamp(-1.0, 1.0)).sqrt() * 0.7071; for (i, src) in samples.into_iter().enumerate() { mixed[start + i][0] += src * l; mixed[start + i][1] += src * r; } }
+                        let peak = mixed.iter().flat_map(|f| f.iter()).fold(0.0f32, |p, s| p.max(s.abs()));
+                        if peak > 0.98 { let gain = 0.98 / peak; for frame in &mut mixed { frame[0] *= gain; frame[1] *= gain; } }
+                        (mixed.into_iter().flatten().collect(), 2)
+                    }
+                };
+                if channels == 2 {
+                    let frames: Vec<[f32; 2]> = pcm.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+                    easy2sound::audio::save_wav_stereo_16(&output, &frames, renderer.neural.sample_rate as u32)
+                } else {
+                    easy2sound::audio::save_wav_16(&output, &pcm, renderer.neural.sample_rate as u32)
+                }.map_err(|e| format!("保存 WAV 失败: {e}"))?;
+                Ok((pcm, renderer.neural.sample_rate, output, channels))
+            })();
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        }).ok();
     }
 
     fn pick_custom_portrait(&mut self) {
@@ -1090,39 +1686,33 @@ impl StudioApp {
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
         match ext.as_str() {
-            "e2sproj" | "json" => match Project::load_json(path) {
+            "mue2s" => match Project::import_mue2s(path) {
                 Ok(proj) => {
+                    let count = proj.tracks.len();
                     self.push_undo();
                     self.project = proj;
-                    self.current_project_path = Some(path.to_path_buf());
+                    self.saved_project = Some(self.project.clone());
+                    self.project_path = Some(path.to_path_buf());
                     self.piano.selected.clear();
                     self.piano.center_on_notes(&self.project);
-                    let active_idx = self.project.active_track;
-                    let _ = self.ensure_track_vb(active_idx);
-                    self.sync_audio_tracks(ctx);
-                    self.status_msg = format!("Opened: {}", path.display());
+                    self.status_msg = format!("Imported MUE2S: {count} tracks · {:.1} BPM", self.project.bpm);
                 }
                 Err(e) => self.status_msg = e,
             },
-            "ustx" => match Project::import_ustx(path) {
+            "e2s" => match Project::import_e2s(path) {
                 Ok(proj) => {
-                    let n_notes = proj.active_track().notes.len();
-                    let n_tracks = proj.tracks.len();
+                    let count = proj.active_track().notes.len();
                     self.push_undo();
                     self.project = proj;
-                    self.current_project_path = None;
+                    self.saved_project = Some(self.project.clone());
+                    self.project_path = None;
                     self.piano.selected.clear();
                     self.piano.center_on_notes(&self.project);
-                    let active_idx = self.project.active_track;
-                    let _ = self.ensure_track_vb(active_idx);
-                    self.status_msg = format!(
-                        "Imported {} ({n_tracks}t, {n_notes}n, {:.1} BPM)",
-                        self.project.name, self.project.bpm
-                    );
+                    self.status_msg = format!("Imported E2S: {count} notes · {:.1} BPM", self.project.bpm);
                 }
                 Err(e) => self.status_msg = e,
             },
-            "mid" | "midi" => match import_midi(path) {
+            "ust" | "mid" | "midi" => match import_score_via_cache(path) {
                 Ok(mut proj) => {
                     let default_singer = self
                         .project
@@ -1141,14 +1731,16 @@ impl StudioApp {
                     let n_notes = proj.active_track().notes.len();
                     self.push_undo();
                     self.project = proj;
-                    self.current_project_path = None;
+                    self.saved_project = Some(self.project.clone());
+                    self.project_path = None;
                     self.piano.selected.clear();
                     self.piano.center_on_notes(&self.project);
                     let active_idx = self.project.active_track;
                     let _ = self.ensure_track_vb(active_idx);
                     self.status_msg = format!(
-                        "Imported MIDI {} ({n_tracks}t, {n_notes}n, {:.1} BPM)",
-                        self.project.name, self.project.bpm
+                        "Imported {} via E2S cache ({n_tracks} tracks, {n_notes} notes, {:.1} BPM)",
+                        path.extension().unwrap_or_default().to_string_lossy().to_ascii_uppercase(),
+                        self.project.bpm
                     );
                 }
                 Err(e) => self.status_msg = e,
@@ -1170,6 +1762,147 @@ impl StudioApp {
     }
 
     fn poll_async(&mut self, ctx: &egui::Context) {
+        let neural_events: Vec<NeuralTrackEvent> = self.neural_track_rx.as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        for event in neural_events {
+            match event {
+                NeuralTrackEvent::Started { job_id, sample_rate, total_ms, phrase_count, auto_play } => {
+                    if job_id != self.neural_track_job { continue; }
+                    self.last_sr = sample_rate.max(1);
+                    self.last_channels = 1;
+                    self.total_song_ms = total_ms;
+                    self.last_pcm_start_ms = 0.0;
+                    self.last_pcm = vec![0.0; (total_ms * sample_rate as f32 / 1000.0).ceil() as usize];
+                    self.wave_peaks = vec![0.0; 1200];
+                    self.neural_track_progress = (0, phrase_count);
+                    self.neural_track_auto_play = auto_play;
+                    self.neural_stream_started = false;
+                    self.status_msg = if auto_play {
+                        format!("Rendering AI phrase 1/{phrase_count}...")
+                    } else {
+                        format!("Rendering {phrase_count} AI phrases for full export...")
+                    };
+                }
+                NeuralTrackEvent::RenderingPhrase { job_id, index, total } => {
+                    if job_id != self.neural_track_job { continue; }
+                    self.neural_track_progress = (index, total);
+                    self.status_msg = format!("正在渲染 AI 第 {} / {} 段…", index + 1, total);
+                }
+                NeuralTrackEvent::PhonemesResolved { job_id, updates } => {
+                    if job_id != self.neural_track_job { continue; }
+                    let undo_snap = self.project.clone();
+                    let mut changed = false;
+                    for (id, phoneme) in updates {
+                        if let Some(note) = self.project.active_track_mut().notes.iter_mut().find(|note| note.id == id) {
+                            if note.phoneme.trim().is_empty() && !phoneme.trim().is_empty() {
+                                note.phoneme = phoneme;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        self.undo_stack.push(undo_snap);
+                        if self.undo_stack.len() > 60 { self.undo_stack.remove(0); }
+                        self.redo_stack.clear();
+                        self.status_msg = "Phonemes resolved and added to notes".into();
+                    }
+                }
+                NeuralTrackEvent::PhraseReady { job_id, index, start_ms, end_ms, mut pcm } => {
+                    if job_id != self.neural_track_job { continue; }
+                    self.neural_track_progress = (index + 1, self.neural_track_progress.1);
+                    let sr = self.last_sr.max(1);
+                    let clip_frames = ((end_ms - start_ms).max(0.0) * sr as f32 / 1000.0).ceil() as usize;
+                    pcm.truncate(clip_frames.min(pcm.len()));
+                    let dst = (start_ms.max(0.0) * sr as f32 / 1000.0).round() as usize;
+                    let copy_len = pcm.len().min(self.last_pcm.len().saturating_sub(dst));
+                    if copy_len > 0 {
+                        self.last_pcm[dst..dst + copy_len].copy_from_slice(&pcm[..copy_len]);
+                        update_waveform_peaks_range(&mut self.wave_peaks, &self.last_pcm, 1, dst, dst + copy_len);
+                    }
+                    if self.neural_track_auto_play {
+                        let cursor = self.neural_stream_cursor_ms;
+                        if end_ms > cursor {
+                            let trim_frames = (((cursor - start_ms).max(0.0) * sr as f32 / 1000.0).round() as usize).min(pcm.len());
+                            let phrase_start_ms = start_ms + trim_frames as f32 * 1000.0 / sr as f32;
+                            let gap_frames = ((phrase_start_ms - cursor).max(0.0) * sr as f32 / 1000.0).round() as usize;
+                            let mut stream_pcm = vec![0.0; gap_frames];
+                            stream_pcm.extend_from_slice(&pcm[trim_frames..]);
+                            let stream_stereo: Vec<f32> = stream_pcm.iter().flat_map(|&sample| [sample, sample]).collect();
+                            let stem_key = self.project.active_track as u64;
+                            if !self.neural_stream_started {
+                                self.push_live_mix_params();
+                                self.audio.start_stem_stream(
+                                    vec![(stem_key, false, stream_stereo)],
+                                    sr as u32,
+                                    cursor,
+                                    (self.neural_stream_total_ms - cursor).max(0.0),
+                                    self.master_volume,
+                                );
+                                self.neural_stream_started = true;
+                            } else if !stream_stereo.is_empty() {
+                                self.audio.append_stem_stream(vec![(stem_key, false, stream_stereo)], sr as u32);
+                            }
+                            self.neural_stream_cursor_ms = end_ms.max(phrase_start_ms);
+                        }
+                    }
+                    self.status_msg = format!("Rendered AI phrase {}/{}", index + 1, self.neural_track_progress.1);
+                }
+                NeuralTrackEvent::Exported { job_id, result } => {
+                    if job_id != self.neural_track_job { continue; }
+                    self.status_msg = match result {
+                        Ok(path) => format!("Exported full AI track: {}", path.display()),
+                        Err(error) => format!("AI export failed: {error}"),
+                    };
+                }
+                NeuralTrackEvent::Done { job_id, cancelled } => {
+                    if job_id != self.neural_track_job { continue; }
+                    if self.neural_track_auto_play && !cancelled {
+                        let sr = self.last_sr.max(1);
+                        let remaining = (self.neural_stream_total_ms - self.neural_stream_cursor_ms).max(0.0);
+                        let tail_frames = (remaining * sr as f32 / 1000.0).round() as usize;
+                        if !self.neural_stream_started {
+                            let start = self.neural_stream_cursor_ms;
+                            self.push_live_mix_params();
+                            self.audio.start_stem_stream(
+                                vec![(self.project.active_track as u64, false, vec![0.0; tail_frames.saturating_mul(2)])],
+                                sr as u32,
+                                start,
+                                remaining,
+                                self.master_volume,
+                            );
+                            self.neural_stream_started = true;
+                        } else if tail_frames > 0 {
+                            self.audio.append_stem_stream(
+                                vec![(self.project.active_track as u64, false, vec![0.0; tail_frames.saturating_mul(2)])],
+                                sr as u32,
+                            );
+                        }
+                        self.audio.finish_stream();
+                    }
+                    self.neural_track_rendering = false;
+                    self.neural_track_rx = None;
+                    self.neural_track_cancel = None;
+                    if cancelled {
+                        self.status_msg = "AI render cancelled".into();
+                    } else if self.neural_track_auto_play {
+                        self.status_msg = if self.audio.available.load(Ordering::Relaxed) {
+                            "AI phrases rendered; playback queued".into()
+                        } else {
+                            "AI rendered, but no audio output device is available".into()
+                        };
+                    }
+                }
+                NeuralTrackEvent::Failed { job_id, message } => {
+                    if job_id != self.neural_track_job { continue; }
+                    self.audio.finish_stream();
+                    self.neural_track_rendering = false;
+                    self.neural_track_rx = None;
+                    self.neural_track_cancel = None;
+                    self.status_msg = format!("AI render failed: {message}");
+                }
+            }
+        }
         while let Ok((path, res)) = self.audio_decode_rx.try_recv() {
             self.loading_audio.remove(&path);
             match res {
@@ -1184,6 +1917,25 @@ impl StudioApp {
                 Err(e) => {
                     self.status_msg = e;
                 }
+            }
+        }
+        if let Some(rx) = &self.neural_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.neural_rendering = false;
+                self.neural_rx = None;
+                match result {
+                    Ok((pcm, sr, path, channels)) => {
+                        self.last_pcm = pcm.clone();
+                        self.last_channels = channels;
+                        self.last_sr = sr;
+                        self.total_song_ms = pcm.len() as f32 * 1000.0 / (sr.max(1) * channels as usize) as f32;
+                        self.wave_peaks = pcm.iter().step_by((pcm.len() / 1200).max(1)).map(|x| x.abs()).collect();
+                        self.audio.play_pcm(pcm, sr as u32, channels, 0.0, self.master_volume);
+                        self.status_msg = format!("Neural render saved and playing: {}", path.display());
+                    }
+                    Err(e) => self.status_msg = format!("Neural render failed: {e}"),
+                }
+                ctx.request_repaint();
             }
         }
         if let Some(rx) = &self.portrait_rx {
@@ -1287,6 +2039,7 @@ impl StudioApp {
                         chunk_end_ms: _,
                         req_playhead_ms,
                         pcm,
+                        stems,
                         sr,
                         channels,
                         is_stream_chunk,
@@ -1327,21 +2080,23 @@ impl StudioApp {
                                     .min(chunk_frames.saturating_sub(1));
                                 let actual_start_ms = chunk_start_ms + trim_frames as f32 * 1000.0 / sr.max(1) as f32;
                                 let remaining_dur_ms = (self.last_pcm_start_ms + self.total_song_ms - actual_start_ms).max(0.0);
-                                let first_pcm = if trim_frames > 0 {
-                                    pcm[trim_frames * ch..].to_vec()
+                                if !stems.is_empty() {
+                                    let trimmed = stems.into_iter().map(|(key, balance, data)| {
+                                        let offset = (trim_frames * 2).min(data.len());
+                                        (key, balance, if offset > 0 { data[offset..].to_vec() } else { data })
+                                    }).collect();
+                                    self.push_live_mix_params();
+                                    self.audio.start_stem_stream(trimmed, sr as u32, actual_start_ms, remaining_dur_ms, self.master_volume);
                                 } else {
-                                    pcm
-                                };
-                                self.audio.start_stream(
-                                    first_pcm,
-                                    sr as u32,
-                                    channels,
-                                    actual_start_ms,
-                                    remaining_dur_ms,
-                                    self.master_volume,
-                                );
+                                    let first_pcm = if trim_frames > 0 { pcm[trim_frames * ch..].to_vec() } else { pcm };
+                                    self.audio.start_stream(first_pcm, sr as u32, channels, actual_start_ms, remaining_dur_ms, self.master_volume);
+                                }
                             } else {
-                                self.audio.append_stream(pcm, sr as u32, channels);
+                                if !stems.is_empty() {
+                                    self.audio.append_stem_stream(stems, sr as u32);
+                                } else {
+                                    self.audio.append_stream(pcm, sr as u32, channels);
+                                }
                             }
                         }
                     }
@@ -1498,7 +2253,8 @@ impl StudioApp {
                         if ui.button(tr(l, "New Project", "新建工程", "新規プロジェクト")).clicked() {
                             self.push_undo();
                             self.project = Project::empty();
-                            self.current_project_path = None;
+                            self.saved_project = None;
+                            self.project_path = None;
                             self.piano.selected.clear();
                             self.status_msg = "New project".into();
                             ui.close_menu();
@@ -1506,80 +2262,35 @@ impl StudioApp {
                         if ui.button(tr(l, "Load Demo", "载入示例", "デモ読込")).clicked() {
                             self.push_undo();
                             self.project = Project::demo_melody();
-                            self.current_project_path = None;
+                            self.saved_project = None;
+                            self.project_path = None;
                             self.piano.selected.clear();
                             self.piano.center_on_notes(&self.project);
                             self.status_msg = "Demo loaded".into();
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button(tr(l, "Open .e2sproj...", "打开工程...", "開く...")).clicked() {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .add_filter("Easy2Sound", &["e2sproj", "json"])
-                                .pick_file()
-                            {
-                                match Project::load_json(&p) {
-                                    Ok(proj) => {
-                                        self.push_undo();
-                                        self.project = proj;
-                                        self.current_project_path = Some(p.clone());
-                                        self.piano.selected.clear();
-                                        self.piano.center_on_notes(&self.project);
-                                        self.status_msg = format!("Opened: {}", p.display());
-                                    }
-                                    Err(e) => self.status_msg = e,
-                                }
-                            }
+                        if ui.button(tr(l, "Save  Ctrl+S", "保存  Ctrl+S", "保存  Ctrl+S")).clicked() {
+                            self.save_project();
                             ui.close_menu();
                         }
-                        if ui.button(tr(l, "Save Project", "保存工程", "保存")).clicked() {
-                            let target = self.current_project_path.clone().or_else(|| {
-                                rfd::FileDialog::new()
-                                    .set_file_name(format!("{}.e2sproj", self.project.name))
-                                    .add_filter("Easy2Sound", &["e2sproj"])
-                                    .save_file()
-                            });
-                            if let Some(p) = target {
-                                match self.project.save_json(&p) {
-                                    Ok(()) => {
-                                        self.current_project_path = Some(p.clone());
-                                        self.status_msg = format!("Saved: {}", p.display());
-                                    }
-                                    Err(e) => self.status_msg = e,
-                                }
-                            }
+                        if ui.button(tr(l, "Save As...", "另存为...", "名前を付けて保存...")).clicked() {
+                            self.save_project_as();
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button(tr(l, "Import .ustx...", "导入 .ustx...", ".ustx 読込...")).clicked() {
+                        if ui.button(tr(l, "Open Score...", "打开乐谱...", "楽譜を開く...")).clicked() {
                             if let Some(p) = rfd::FileDialog::new()
-                                .add_filter("OpenUtau USTX", &["ustx"])
+                                .add_filter("Scores", &["e2s", "mue2s", "ust", "mid", "midi"])
                                 .pick_file()
                             {
-                                match Project::import_ustx(&p) {
-                                    Ok(proj) => {
-                                        let n_notes = proj.active_track().notes.len();
-                                        let n_tracks = proj.tracks.len();
-                                        self.push_undo();
-                                        self.project = proj;
-                                        self.current_project_path = None;
-                                        self.piano.selected.clear();
-                                        self.piano.center_on_notes(&self.project);
-                                        let active_idx = self.project.active_track;
-                                        let _ = self.ensure_track_vb(active_idx);
-                                        self.status_msg = format!(
-                                            "Imported {} ({n_tracks}t, {n_notes}n, {:.1} BPM)",
-                                            self.project.name, self.project.bpm
-                                        );
-                                    }
-                                    Err(e) => self.status_msg = e,
-                                }
+                                self.open_or_import_path(&p, ctx);
                             }
                             ui.close_menu();
                         }
-                        if ui.button(tr(l, "Import MIDI (.mid)...", "导入 MIDI (.mid)...", "MIDI 読込 (.mid)...")).clicked() {
+                        if ui.button(tr(l, "Import Score...", "导入乐谱...", "楽譜を読み込む...")).clicked() {
                             if let Some(p) = rfd::FileDialog::new()
-                                .add_filter("MIDI", &["mid", "midi"])
+                                .add_filter("Scores", &["e2s", "mue2s", "ust", "mid", "midi"])
                                 .pick_file()
                             {
                                 self.open_or_import_path(&p, ctx);
@@ -1596,21 +2307,11 @@ impl StudioApp {
                                 .add_filter("WAV Audio", &["wav"])
                                 .save_file()
                             {
-                                self.trigger_render(false, false, Some(p));
+                                self.trigger_render(false, false, Some(p), ui.ctx());
                             }
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button(tr(l, "Add VB Dir...", "添加声库目录...", "音源フォルダ追加...")).clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                if !self.voicebank_dirs.iter().any(|d| d == &dir) {
-                                    self.voicebank_dirs.push(dir);
-                                }
-                                self.voicebanks = scan_voicebanks(&self.voicebank_dirs);
-                                self.status_msg = format!("Scanned {} voicebanks", self.voicebanks.len());
-                            }
-                            ui.close_menu();
-                        }
                     });
 
                     ui.menu_button(tr(l, "Edit", "编辑", "編集"), |ui| {
@@ -1624,7 +2325,7 @@ impl StudioApp {
                         }
                         ui.separator();
                         if ui.button(tr(l, "Select All", "全选", "すべて選択")).clicked() {
-                            self.piano.selected = self.project.active_track().notes.iter().map(|n| n.id).collect();
+                            self.piano.selected = self.project.active_track().notes.iter().filter(|n| !is_sil_note(n)).map(|n| n.id).collect();
                             ui.close_menu();
                         }
                         if ui.add_enabled(!self.piano.selected.is_empty(), egui::Button::new(tr(l, "Deselect", "取消选择", "選択解除"))).clicked() {
@@ -1795,22 +2496,26 @@ impl StudioApp {
                     });
 
                     ui.menu_button(tr(l, "Render", "渲染", "再生"), |ui| {
-                        let is_playing = self.audio.is_playing();
+                        let is_playing = self.audio.is_playing() || self.neural_track_rendering;
                         if ui.button(if is_playing { tr(l, "Stop  Space", "停止  Space", "停止  Space") } else { tr(l, "Play  Space", "播放  Space", "再生  Space") }).clicked() {
                             if is_playing {
                                 self.stream_job_id = None;
+                                if let Some(cancel) = &self.neural_track_cancel { cancel.store(true, Ordering::Relaxed); }
+                                self.neural_track_rendering = false;
+                                self.neural_track_rx = None;
+                                self.neural_track_cancel = None;
                                 self.audio.stop();
                             } else {
-                                self.trigger_render(false, true, None);
+                                self.trigger_render(false, true, None, ui.ctx());
                             }
                             ui.close_menu();
                         }
-                        if ui.add_enabled(!self.piano.selected.is_empty(), egui::Button::new(tr(l, "Play Selected", "试听选中", "選択再生"))).clicked() {
-                            self.trigger_render(true, true, None);
+                        if ui.add_enabled(!self.piano.selected.is_empty() && (self.engine.is_some() || !self.acoustic_models.is_empty()), egui::Button::new(tr(l, "Play Selected", "试听选中", "選択再生"))).clicked() {
+                            self.trigger_render(true, true, None, ui.ctx());
                             ui.close_menu();
                         }
                         if ui.add_enabled(!self.rendering && self.engine.is_some(), egui::Button::new(tr(l, "Re-render", "重渲染", "再レンダリング"))).clicked() {
-                            self.trigger_render(false, false, None);
+                            self.trigger_render(false, false, None, ui.ctx());
                             ui.close_menu();
                         }
                         ui.separator();
@@ -1923,7 +2628,7 @@ impl StudioApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    let is_playing = self.audio.is_playing();
+                    let is_playing = self.audio.is_playing() || self.neural_track_rendering;
 
                     if transport_icon_btn(ui, "rewind", false, true)
                         .on_hover_text("Rewind to 00:00.0")
@@ -1937,23 +2642,27 @@ impl StudioApp {
                         ui,
                         if is_playing { "stop" } else { "play" },
                         is_playing,
-                        self.engine.is_some() || is_playing,
+                        self.engine.is_some() || !self.acoustic_models.is_empty() || is_playing,
                     )
                     .on_hover_text("Play / Stop (Space)")
                     .clicked()
                     {
                         if is_playing {
                             self.stream_job_id = None;
+                            if let Some(cancel) = &self.neural_track_cancel { cancel.store(true, Ordering::Relaxed); }
+                            self.neural_track_rendering = false;
+                            self.neural_track_rx = None;
+                            self.neural_track_cancel = None;
                             self.audio.stop();
                         } else {
-                            self.trigger_render(false, true, None);
+                            self.trigger_render(false, true, None, ui.ctx());
                         }
                     }
-                    if transport_icon_btn(ui, "play_sel", false, !self.piano.selected.is_empty() && self.engine.is_some())
+                    if transport_icon_btn(ui, "play_sel", false, !self.piano.selected.is_empty() && (self.engine.is_some() || !self.acoustic_models.is_empty()))
                         .on_hover_text("Play selected notes")
                         .clicked()
                     {
-                        self.trigger_render(true, true, None);
+                        self.trigger_render(true, true, None, ui.ctx());
                     }
 
                     ui.add_space(6.0);
@@ -2341,7 +3050,7 @@ impl StudioApp {
                 .corner_radius(CornerRadius::same(2));
             if cols[0].add_sized([cols[0].available_width(), 24.0], apply_btn).clicked() {
                 let only_sel = !self.piano.selected.is_empty();
-                self.trigger_render(only_sel, true, None);
+                self.trigger_render(only_sel, true, None, cols[0].ctx());
             }
             if cols[1]
                 .add_sized(
@@ -2473,7 +3182,16 @@ impl StudioApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(tr(l, "Lyric", "歌词", "歌詞")).size(11.0).color(TEXT_MUTED));
-                    ui.text_edit_singleline(&mut note.lyric);
+                    if ui.text_edit_singleline(&mut note.lyric).changed() {
+                        note.phoneme.clear();
+                        need_undo = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr(l, "Phoneme", "音素", "音素")).size(11.0).color(TEXT_MUTED));
+                    if ui.text_edit_singleline(&mut note.phoneme).changed() {
+                        need_undo = true;
+                    }
                 });
                 if let Some(rn) = &resolved_info {
                     let col = if rn.oto.is_some() || rn.is_rest { ACCENT_SAGE } else { ACCENT_RED };
@@ -2496,7 +3214,7 @@ impl StudioApp {
 
             let mut dyn_v = ref_note.dynamics;
             let mut vel_v = ref_note.velocity;
-            let mut hb_v = ref_note.breath_hb;
+            let mut hb_v = (ref_note.breath_hb - 100.0).clamp(0.0, 100.0);
             let mut ht_v = ref_note.tension_ht;
             let mut g_v = ref_note.gender_g;
             let mut snap_v = ref_note.snap_first;
@@ -2506,19 +3224,11 @@ impl StudioApp {
             let s_vel = format!("{:.0}", vel_v);
             let c_vel = inline_slider_row(ui, "VEL", &mut vel_v, 20.0..=200.0, s_vel, 100.0);
             let s_hb = format!("{:.0}", hb_v);
-            let c_hb = inline_slider_row(ui, "BRE", &mut hb_v, 0.0..=250.0, s_hb, 100.0);
+            let c_hb = inline_slider_row(ui, "BRE", &mut hb_v, 0.0..=100.0, s_hb, 0.0);
             let s_ht = format!("{:+.0}", ht_v);
             let c_ht = inline_slider_row(ui, "TEN", &mut ht_v, -100.0..=100.0, s_ht, 0.0);
             let s_g = format!("{:+.0}", g_v);
             let c_g = inline_slider_row(ui, "GEN", &mut g_v, -300.0..=300.0, s_g, 0.0);
-            if !multi {
-                if let Some(note) = self.project.active_track_mut().notes.iter_mut().find(|n| n.id == target_id) {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Flags").size(10.5).color(TEXT_MUTED));
-                        ui.text_edit_singleline(&mut note.flags);
-                    });
-                }
-            }
             let c_snap = ui.checkbox(&mut snap_v, tr(l, "Snap first", "首点衔接", "先頭接続")).changed();
 
             if c_dyn || c_vel || c_hb || c_ht || c_g || c_snap {
@@ -2528,7 +3238,7 @@ impl StudioApp {
                     if sel.contains(&n.id) {
                         if c_dyn { n.dynamics = dyn_v; }
                         if c_vel { n.velocity = vel_v; }
-                        if c_hb { n.breath_hb = hb_v; }
+                        if c_hb { n.breath_hb = 100.0 + hb_v; }
                         if c_ht { n.tension_ht = ht_v; }
                         if c_g { n.gender_g = g_v; }
                         if c_snap { n.snap_first = snap_v; }
@@ -2536,8 +3246,9 @@ impl StudioApp {
                 }
             }
 
-            let mut vl_v = ref_note.vibrato.length_pct;
-            let mut vp_v = ref_note.vibrato.period_ms;
+            let mut vs_v = ref_note.vibrato.start_pct;
+            let mut ve_v = ref_note.vibrato.end_pct;
+            let mut vf_v = ref_note.vibrato.frequency_hz;
             let mut vd_v = ref_note.vibrato.depth_cents;
             let mut vfi_v = ref_note.vibrato.fade_in_pct;
             let mut vfo_v = ref_note.vibrato.fade_out_pct;
@@ -2546,13 +3257,15 @@ impl StudioApp {
             let mut pitch_preset: Option<&'static str> = None;
 
             section_hdr(ui, tr(l, "VIB", "颤音", "ビブラート"));
-            let s_vl = format!("{:.0}%", vl_v);
-            let c_vl = inline_slider_row(ui, tr(l, "Len", "长度", "長"), &mut vl_v, 0.0..=100.0, s_vl, 0.0);
-            let s_vp = format!("{:.0} ms", vp_v);
-            let c_vp = inline_slider_row(ui, tr(l, "Per", "周期", "周期"), &mut vp_v, 80.0..=400.0, s_vp, 175.0);
+            let s_vs = format!("{:.0}%", vs_v);
+            let c_vs = inline_slider_row(ui, tr(l, "Start", "起点", "開始"), &mut vs_v, 0.0..=100.0, s_vs, 40.0);
+            let s_ve = format!("{:.0}%", ve_v);
+            let c_ve = inline_slider_row(ui, tr(l, "End", "终点", "終了"), &mut ve_v, 0.0..=100.0, s_ve, 100.0);
+            let s_vf = format!("{:.1} Hz", vf_v);
+            let c_vf = inline_slider_row(ui, tr(l, "Freq", "频率", "周波数"), &mut vf_v, 1.0..=12.0, s_vf, 5.7);
             let s_vd = format!("{:.0} c", vd_v);
             let c_vd = inline_slider_row(ui, tr(l, "Dep", "深度", "深"), &mut vd_v, 0.0..=120.0, s_vd, 25.0);
-            if vl_v > 0.5 {
+            if ve_v > vs_v {
                 let s_fi = format!("{:.0}%", vfi_v);
                 c_vfi = inline_slider_row(ui, tr(l, "In", "淡入", "入"), &mut vfi_v, 0.0..=50.0, s_fi, 15.0);
                 let s_fo = format!("{:.0}%", vfo_v);
@@ -2622,13 +3335,15 @@ impl StudioApp {
                 }
             });
 
-            if c_vl || c_vp || c_vd || c_vfi || c_vfo || pitch_preset.is_some() {
+            if c_vs || c_ve || c_vf || c_vd || c_vfi || c_vfo || pitch_preset.is_some() {
                 need_undo = true;
                 let sel = &self.piano.selected;
                 for n in &mut self.project.active_track_mut().notes {
                     if sel.contains(&n.id) {
-                        if c_vl { n.vibrato.length_pct = vl_v; }
-                        if c_vp { n.vibrato.period_ms = vp_v; }
+                        if c_vs { n.vibrato.start_pct = vs_v; }
+                        if c_ve { n.vibrato.end_pct = ve_v; }
+                        if c_vs || c_ve { n.vibrato.length_pct = (n.vibrato.end_pct - n.vibrato.start_pct).max(0.0); }
+                        if c_vf { n.vibrato.frequency_hz = vf_v; n.vibrato.period_ms = 1000.0 / vf_v.max(0.1); }
                         if c_vd { n.vibrato.depth_cents = vd_v; }
                         if c_vfi { n.vibrato.fade_in_pct = vfi_v; }
                         if c_vfo { n.vibrato.fade_out_pct = vfo_v; }
@@ -2649,6 +3364,7 @@ impl StudioApp {
                             _ => {}
                         }
                     }
+
                 }
             }
         }
@@ -2663,6 +3379,91 @@ impl StudioApp {
         if let Some(m) = preview_midi {
             self.audio.preview_pitch(m, self.master_volume);
         }
+    }
+
+    fn project_is_dirty(&self) -> bool {
+        self.saved_project.as_ref().is_none_or(|saved| saved != &self.project)
+    }
+
+    fn push_live_mix_params(&self) {
+        let any_solo = self.project.tracks.iter().any(|track| track.solo)
+            || self.project.audio_tracks.iter().any(|track| track.solo);
+        for (index, track) in self.project.tracks.iter().enumerate() {
+            let audible = if any_solo { track.solo } else { !track.mute };
+            let gain = if audible { 10.0f32.powf(track.volume_db / 20.0) } else { 0.0 };
+            self.audio.set_track_mix(index as u64, gain, track.pan);
+        }
+        for track in &self.project.audio_tracks {
+            let audible = if any_solo { track.solo } else { !track.mute };
+            let gain = if audible { 10.0f32.powf(track.volume_db / 20.0) } else { 0.0 };
+            self.audio.set_track_mix(AUDIO_TRACK_KEY_BIT | track.id, gain, track.pan);
+        }
+    }
+
+    fn save_project_to(&mut self, path: PathBuf) -> bool {
+        let mut target = path;
+        if target.extension().and_then(|e| e.to_str()).is_none_or(|e| !e.eq_ignore_ascii_case("e2s")) {
+            target.set_extension("e2s");
+        }
+        match self.project.save_e2s(&target) {
+            Ok(()) => {
+                self.project_path = Some(target.clone());
+                self.saved_project = Some(self.project.clone());
+                self.status_msg = format!("Saved project: {}", target.display());
+                true
+            }
+            Err(error) => {
+                self.status_msg = error;
+                false
+            }
+        }
+    }
+
+    fn save_project(&mut self) -> bool {
+        if let Some(path) = self.project_path.clone() {
+            return self.save_project_to(path);
+        }
+        self.save_project_as()
+    }
+
+    fn save_project_as(&mut self) -> bool {
+        let default_name = format!("{}.e2s", self.project.name);
+        rfd::FileDialog::new()
+            .set_file_name(default_name)
+            .add_filter("Easy2Sound multi-track project", &["e2s"])
+            .save_file()
+            .is_some_and(|path| self.save_project_to(path))
+    }
+
+    fn show_exit_prompt(&mut self, ctx: &egui::Context) {
+        if !self.show_exit_prompt {
+            return;
+        }
+        let l = self.lang;
+        egui::Window::new(tr(l, "Unsaved changes", "工程尚未保存", "未保存の変更"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(tr(l, "Save changes before closing?", "退出前要保存当前工程吗？", "終了前に変更を保存しますか？"));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(tr(l, "Save", "保存", "保存")).clicked() {
+                        if self.save_project() {
+                            self.show_exit_prompt = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                    if ui.button(tr(l, "Don't Save", "不保存", "保存しない")).clicked() {
+                        self.show_exit_prompt = false;
+                        self.allow_close_without_save = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if ui.button(tr(l, "Cancel", "取消", "キャンセル")).clicked() {
+                        self.show_exit_prompt = false;
+                    }
+                });
+            });
     }
 
     fn show_sys_tab(&mut self, ui: &mut egui::Ui) {
@@ -2680,6 +3481,80 @@ impl StudioApp {
             ui.colored_label(ACCENT_RED, format!("Error: {err}"));
         } else {
             ui.label(RichText::new("Initializing ONNX / DirectML...").size(11.0).color(TEXT_SECONDARY));
+        }
+        section_hdr(ui, "ACOUSTIC MODEL");
+        let model_label = self.acoustic_model_dir.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "No model selected".into());
+        ui.label(RichText::new(format!("Model: {model_label}")).size(10.0).color(TEXT_SECONDARY));
+        let mut model_changed = false;
+        egui::ComboBox::from_id_salt("acoustic_model_choice")
+            .selected_text(self.acoustic_model_dir.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Select detected model".into()))
+            .show_ui(ui, |ui| {
+                for (name, path) in &self.acoustic_models {
+                    if ui.selectable_label(self.acoustic_model_dir.as_ref() == Some(path), name).clicked() {
+                        self.acoustic_model_dir = Some(path.clone());
+                        model_changed = true;
+                    }
+                }
+                if self.acoustic_models.is_empty() {
+                    ui.label("No models detected. Choose a model folder below.");
+                }
+            });
+        if model_changed { self.save_ui_prefs(); }
+        if ui.small_button("Choose model folder...").clicked() {
+            if let Some(p) = rfd::FileDialog::new().pick_folder() { self.acoustic_model_dir = Some(p); self.save_ui_prefs(); }
+        }
+        let vocoder_label = self.vocoder_path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "No vocoder selected".into());
+        ui.label(RichText::new(format!("Vocoder: {vocoder_label}")).size(10.0).color(TEXT_SECONDARY));
+        if ui.small_button("Choose vocoder ONNX...").clicked() {
+            if let Some(p) = rfd::FileDialog::new().add_filter("ONNX model", &["onnx"]).pick_file() { self.vocoder_path = Some(p); self.save_ui_prefs(); }
+        }
+        let phonemer_label = self.phonemer_path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "None (use existing phonemes)".into());
+        ui.label(RichText::new(format!("Phonemer: {phonemer_label}")).size(10.0).color(TEXT_SECONDARY));
+        let phonemer_options = discover_phonemers();
+        let mut phonemer_changed = false;
+        egui::ComboBox::from_id_salt("phonemer_choice")
+            .selected_text(self.phonemer_path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "None".into()))
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(self.phonemer_path.is_none(), "None (use existing phonemes)").clicked() {
+                    self.phonemer_path = None;
+                    phonemer_changed = true;
+                }
+                for p in &phonemer_options {
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    if ui.selectable_label(self.phonemer_path.as_ref() == Some(p), &name).clicked() {
+                        self.phonemer_path = Some(p.clone());
+                        phonemer_changed = true;
+                    }
+                }
+            });
+        if phonemer_changed { self.save_ui_prefs(); }
+        ui.horizontal(|ui| {
+            if ui.small_button("Choose phonemer...").clicked() {
+                if let Some(p) = rfd::FileDialog::new().add_filter("Phonemer", &["exe"]).pick_file() {
+                    self.phonemer_path = Some(p);
+                    self.save_ui_prefs();
+                }
+            }
+            if self.phonemer_path.is_some() && ui.small_button("Clear").clicked() {
+                self.phonemer_path = None;
+                self.save_ui_prefs();
+            }
+        });
+        if ui.add_enabled(!self.neural_rendering, egui::Button::new("Render .e2s / .mue2s with acoustic model...")).clicked() {
+            if let Some(input) = rfd::FileDialog::new().add_filter("Easy2Sound score", &["e2s", "mue2s"]).pick_file() {
+                let output = rfd::FileDialog::new().set_file_name(format!("{}.wav", input.file_stem().unwrap_or_default().to_string_lossy())).add_filter("WAV", &["wav"]).save_file();
+                if let Some(output) = output { self.start_neural_render(input, output, ui.ctx()); }
+            }
+        }
+        if self.neural_rendering { ui.label(RichText::new("Neural acoustic render running...").size(10.0).color(ACCENT_AMBER)); }
+        if self.neural_track_rendering {
+            let (done, total) = self.neural_track_progress;
+            let label = if self.neural_track_auto_play {
+                format!("AI playback · rendering phrase {}/{}", done.saturating_add(1).min(total.max(1)), total)
+            } else {
+                format!("AI full-track export · rendering phrase {}/{}", done, total)
+            };
+            ui.label(RichText::new(label).size(10.0).color(ACCENT_AMBER));
         }
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("{}: {}", tr(l, "RAM Cache", "内存缓存", "キャッシュ"), self.cache_size)).monospace().size(10.5).color(TEXT_SECONDARY));
@@ -2856,7 +3731,14 @@ impl eframe::App for StudioApp {
         self.poll_async(ctx);
         self.sync_audio_tracks(ctx);
 
-        // Window drag-and-drop: projects (.e2sproj/.ustx), MIDI (.mid/.midi), audio BGM, portraits
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.project_is_dirty() && !self.allow_close_without_save {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.show_exit_prompt = true;
+            }
+        }
+
+        // Window drag-and-drop: E2S/MUE2S/MIDI scores, audio BGM, portraits
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
             if let Some(path) = file.path {
@@ -2867,11 +3749,15 @@ impl eframe::App for StudioApp {
 
         if !ctx.wants_keyboard_input() && !self.piano.is_editing_lyric() {
             if ctx.input(|i| i.key_pressed(Key::Space)) {
-                if self.audio.is_playing() {
+                if self.audio.is_playing() || self.neural_track_rendering {
                     self.stream_job_id = None;
+                    if let Some(cancel) = &self.neural_track_cancel { cancel.store(true, Ordering::Relaxed); }
+                    self.neural_track_rendering = false;
+                    self.neural_track_rx = None;
+                    self.neural_track_cancel = None;
                     self.audio.stop();
                 } else {
-                    self.trigger_render(false, true, None);
+                    self.trigger_render(false, true, None, ctx);
                 }
             }
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Z)) {
@@ -2879,6 +3765,15 @@ impl eframe::App for StudioApp {
             }
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Y)) {
                 self.redo();
+            }
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::A)) {
+                self.piano.selected = self.project.active_track().notes.iter()
+                    .filter(|note| !is_sil_note(note))
+                    .map(|note| note.id)
+                    .collect();
+            }
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::S)) {
+                self.save_project();
             }
             if !ctx.input(|i| i.modifiers.ctrl)
                 && !self.piano.is_editing_lyric()
@@ -2906,14 +3801,14 @@ impl eframe::App for StudioApp {
             .flat_map(|(_, t)| {
                 let grgb = track_accent_color(t.color_idx);
                 let gcol = Color32::from_rgb(grgb[0], grgb[1], grgb[2]);
-                t.notes.iter().map(move |n| (n.pos_tick, n.dur_tick, n.tone, gcol))
+                t.notes.iter().filter(|n| !is_sil_note(n)).map(move |n| (n.pos_tick, n.dur_tick, n.tone, gcol))
             })
             .collect();
 
         let active_vb = self.get_loaded_vb_for_track(active_idx);
         self.sync_portrait(ctx, active_vb.as_ref());
         let (cp, cs) = split_color_spec(&self.project.active_track().color_override);
-        let resolved_aliases: Vec<(u64, String, bool)> = if let Some(vb) = &active_vb {
+        let resolved_aliases: HashMap<u64, (String, bool)> = if let Some(vb) = &active_vb {
             resolve_track_notes(
                 &self.project.active_track().notes,
                 vb,
@@ -2924,9 +3819,11 @@ impl eframe::App for StudioApp {
             )
             .into_iter()
             .map(|r| (r.note_id, r.alias, r.oto.is_some() || r.is_rest))
+            .into_iter()
+            .map(|(id, alias, matched)| (id, (alias, matched)))
             .collect()
         } else {
-            Vec::new()
+            HashMap::new()
         };
 
         egui::CentralPanel::default()
@@ -2964,8 +3861,7 @@ impl eframe::App for StudioApp {
                             self.arrangement.show(
                                 ui,
                                 &mut self.project,
-                                &self.voicebanks,
-                                &self.loaded_vbs,
+                                &self.acoustic_models,
                                 &self.loaded_audio,
                                 self.playhead_ms,
                                 &self.chunk_states,
@@ -2986,8 +3882,9 @@ impl eframe::App for StudioApp {
                     if arr_out.request_import_audio {
                         self.import_audio_dialog(ctx);
                     }
-                    if let Some((_, vidx)) = arr_out.load_vb_for_track {
-                        let _ = self.ensure_vb_loaded(vidx);
+                    if let Some(model_path) = arr_out.select_acoustic_model {
+                        self.acoustic_model_dir = Some(model_path);
+                        self.save_ui_prefs();
                     }
                     if arr_out.changed_active_track {
                         self.piano.selected.clear();
@@ -3049,7 +3946,21 @@ impl eframe::App for StudioApp {
                             {
                                 self.piano.tool = ToolMode::PitchDraw;
                             }
+                            if tool_icon_btn(ui, ToolMode::Split, self.piano.tool == ToolMode::Split)
+                                .on_hover_text(tr(l, "Split notes", "切割音符", "ノート分割"))
+                                .clicked()
+                            {
+                                self.piano.tool = ToolMode::Split;
+                            }
 
+                            ui.separator();
+                            let split_active = self.arrangement.tool == ArrTool::Split;
+                            if ui.selectable_label(split_active, RichText::new("✂").size(14.0))
+                                .on_hover_text(tr(l, "Split arrangement clips", "切割编曲音轨", "アレンジクリップを分割"))
+                                .clicked()
+                            {
+                                self.arrangement.tool = if split_active { ArrTool::Select } else { ArrTool::Split };
+                            }
                             ui.separator();
                             let snap_is_on = self.piano.snap_enabled && self.piano.snap_div > 0;
                             if magnet_icon_btn(ui, snap_is_on)
@@ -3180,7 +4091,7 @@ impl eframe::App for StudioApp {
                                 let active_t = self.project.active_track();
                                 let vb_name = if active_t.singer_name.is_empty() { "No VB" } else { active_t.singer_name.as_str() };
                                 ui.label(
-                                    RichText::new(format!("{} · {} ({})", active_t.name, vb_name, active_t.notes.len()))
+                                    RichText::new(format!("{} · {} ({})", active_t.name, vb_name, active_t.notes.iter().filter(|n| !is_sil_note(n)).count()))
                                         .size(10.5)
                                         .color(TEXT_SECONDARY),
                                 );
@@ -3239,7 +4150,7 @@ impl eframe::App for StudioApp {
                     self.follow_paused_by_user = true;
                 }
                 if pr_out.double_click_play {
-                    self.trigger_render(false, true, None);
+                    self.trigger_render(false, true, None, ui.ctx());
                 }
 
                 // 4. Param Lane
@@ -3298,15 +4209,17 @@ impl eframe::App for StudioApp {
             );
             let hint = tr(
                 self.lang,
-                "Drop .e2sproj / .ustx / .mid / Audio (WAV·MP3·FLAC·OGG)",
-                "拖放导入 .e2sproj / .ustx / .mid / 伴奏音频 (WAV·MP3·FLAC·OGG)",
-                "ドロップして読込 (.e2sproj / .ustx / .mid / 伴奏音声)",
+                "Drop .e2s / .mue2s / .mid / Audio (WAV·MP3·FLAC·OGG)",
+                "拖放导入 .e2s / .mue2s / .mid / 伴奏音频 (WAV·MP3·FLAC·OGG)",
+                "ドロップして読込 (.e2s / .mue2s / .mid / 伴奏音声)",
             );
             let pill = Rect::from_center_size(screen.center(), Vec2::new(430.0, 44.0));
             lp.rect_filled(pill, CornerRadius::same(6), BG_PANEL);
             lp.rect_stroke(pill, CornerRadius::same(6), Stroke::new(1.2_f32, ACCENT), StrokeKind::Inside);
             lp.text(pill.center(), Align2::CENTER_CENTER, hint, FontId::proportional(13.0), TEXT_PRIMARY);
         }
+        self.push_live_mix_params();
+        self.show_exit_prompt(ctx);
     }
 }
 

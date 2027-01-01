@@ -1,236 +1,61 @@
 # Easy2Sound
 
-一个基于 **hifisampler** 二次开发的 UTAU 兼容歌声合成工具链（非官方、非关联项目）。
+Easy2Sound is a UTAU-compatible singing synthesis toolkit with the native Easy2Sound Studio desktop editor, neural acoustic rendering, phoneme converters, and command-line tools.
 
-> ⚠️ 本项目渲染引擎（server / server_onnx / server_onnx_rs / resampler 客户端 / HN-SEP 模型）
-> 均衍生自 [openhachimi/hifisampler](https://github.com/openhachimi/hifisampler)，遵循其开源许可；
-> 自研部分为 e2s/mue2s 格式、WebUI 编辑器、多语言词典工具与音源制作工具。
-> 详见下方 [上游项目与致谢](#上游项目与致谢)。
-> ⚠️ 本项目有AI编写成分 ⚠️
+The rendering engine and some model components are derived from [openhachimi/hifisampler](https://github.com/openhachimi/hifisampler) and its upstream projects. Easy2Sound is an independent project and is not affiliated with UTAU or the upstream authors.
 
-## 目录
+## Features
 
-- [上游项目与致谢](#上游项目与致谢)
-- [功能特性](#功能特性)
-- [快速开始](#快速开始)
-- [从源码构建](#从源码构建)
-- [命令行参数](#命令行参数)
-- [报错解决方案](#报错解决方案)
-- [相关法律条文](#相关法律条文)
-- [贡献者](#贡献者)
+- Native Rust desktop editor, Easy2Sound Studio
+- Neural acoustic rendering for `.e2s` and multi-track `.mue2s` files
+- UTAU voicebank rendering and audio, MIDI, E2S, and MUE2S import
+- Selectable Chinese, Japanese, English, and IPA phonemers
+- ONNX Runtime inference with DirectML support on Windows
+- Rust command-line tools for E2S conversion and rendering
 
----
+## Build from source
 
-## 上游项目与致谢
+Install the Rust toolchain, GNU Make, and Python 3.10 or later. Windows builds use MSYS2 or another Make environment that provides `cp` and `mkdir`. From the repository's `src` directory, run `make`; the Makefile detects Windows, Linux, or macOS and chooses the binary suffix and launcher for that platform.
 
-本项目离不开以下开源项目的贡献，特此致谢：
-
-| 项目 | 用途 | 许可证 |
-|---|---|---|
-| [openhachimi/hifisampler](https://github.com/openhachimi/hifisampler) | 渲染服务器（PyTorch/ONNX/Rust 版）、HN-SEP 分离、resampler 客户端 | 待确认（以仓库为准） |
-| [openvpi/vocoders](https://github.com/openvpi/vocoders) | PC-NSF-HiFiGAN 声码器（44.1k/hop512/128bin） | 待确认（以仓库为准） |
-| [UtaUtaUtau/straycat](https://github.com/UtaUtaUtau/straycat) | hifisampler 的上游（WORLD resampler） | 待确认（以仓库为准） |
-| [wolfgitpr/HubertFA](https://relatedrepos.com/gh/wolfgitpr/HubertFA) | Hubert 强制对齐（音素边界 TextGrid） | 待确认（以仓库为准） |
-
-> 各上游项目的许可证以其仓库内 LICENSE 文件为准；使用本项目包含的模型权重时，请一并遵守对应模型发布页的条款。
-
----
-
-## 功能特性
-
-- 基于 NSF-HiFiGAN 的高质量声码器
-- 支持 ONNX 推理（无需 CUDA）
-- 支持多语言音素转换（中文、日文、英文、IPA）
-- 提供 WebUI 界面（未完成）
-- 合成器客户端使用 Rust 编写，性能优异
-
----
-
-## 快速开始
-
-### 方式一：使用预编译版本
-
-1. 下载最新版本的发行包
-2. 解压后运行
-
-### 方式二：从源码构建
-
-#### 环境要求
-
-- **Python** 3.10 或更高版本
-- **Rust** 工具链（用于编译客户端）
-- **Make**（用于批量构建）
-
-#### 安装步骤
-
-**1. 克隆仓库**
-
-```bash
-git clone https://github.com/QianSiqi/Easy2Sound.git
-cd Easy2Sound
-```
-
-**2. 安装 Python 依赖**
-
-```bash
+```sh
 cd src
-pip install -r requirements.txt
+make
 ```
 
-**3. 启动服务端**
+The build stages the application and available local assets under the repository-root `release` directory. On Windows, launch with `release/start_e2s_studio.bat`; on Linux and macOS, use `release/start_e2s_studio.sh`. Source checkouts can use the matching launcher in `src`.
 
-推荐使用 ONNX 版本（无需安装 PyTorch 和 CUDA）：
+## Release layout
 
-```bash
-python server_onnx.py
+```text
+release/
+├── e2s_studio[.exe]
+├── ONNX Runtime shared library (when available)
+├── Phonemers/       # Chinese, Japanese, English, and IPA converters
+├── Resamplers/      # UTAU resampler
+└── Singers/         # Local acoustic models containing model_meta.json
 ```
 
-如果需要使用 CUDA 加速，请先安装 PyTorch：
+The Makefile builds the Studio, command-line tools, phonemers, and resampler. Acoustic models and the HiFi-GAN vocoder are managed separately in the release folder. It does not build Rust_hifire or create a UTAU singer folder. Rust_hifire is a standalone Cargo project in `src/Rust_hifire`; build it from that directory when needed. Studio lists acoustic models from `Singers` and also allows choosing a model folder manually. The phonemer selector lists executables from `Phonemers`.
 
-```bash
-# 根据你的 CUDA 版本选择合适的命令
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
-```
+`make clean` cleans Cargo build caches and preserves packaged singer and model folders.
 
-查看 CUDA 版本：
+## Command-line tools
 
-```bash
-nvidia-smi
-```
+- `read_e2s <input.e2s> [output.wav]`
+- `read_mue2s <input.mue2s> [output.wav]`
+- `ust2e2s <input.ust> [output.e2s]`
+- `midi2e2s <input.mid> [output.e2s]`
 
-然后启动 CUDA 版本的服务端：
+## Upstream projects and licensing
 
-```bash
-python server.py
-```
+- [openhachimi/hifisampler](https://github.com/openhachimi/hifisampler) — rendering engine and related components
+- [openvpi/vocoders](https://github.com/openvpi/vocoders) — PC-NSF-HiFiGAN vocoder
+- [UtaUtaUtau/straycat](https://github.com/UtaUtaUtau/straycat) — upstream resampler work
+- [wolfgitpr/HubertFA](https://relatedrepos.com/gh/wolfgitpr/HubertFA) — forced alignment
 
-**4. 构建 Rust 客户端**
+Easy2Sound-authored code is licensed under MIT; see [LICENSE](LICENSE). Follow each upstream project's license and each voicebank or model's terms when using or redistributing third-party components.
 
-```bash
-cd src
-make build
-```
+## Other languages
 
-构建完成后会生成以下可执行文件：
-- `resampler.exe` - 重采样器
-- `english_dict_lookup.exe` - 英文词典查询
-- `ch-ddy-ysq.exe` - 中文音素转换
-- `jp-ddy-ysq.exe` - 日文音素转换
-- `ipa-ysq.exe` - IPA 音素转换
-
----
-
-## 命令行参数
-
-客户端命令格式：
-
-```bash
-resampler <输入文件> <输出文件> <音高> <力度> [选项]
-```
-
-**参数说明：**
-
-| 参数 | 说明 |
-|------|------|
-| `in_file` | 输入音频文件 |
-| `out_file` | 输出音频文件 |
-| `pitch` | 音高 |
-| `velocity` | 力度 |
-
-**可选参数：**
-
-| 参数 | 说明 |
-|------|------|
-| `offset` | 偏移量 |
-| `length` | 长度 |
-| `consonant` | 辅音 |
-| `cutoff` | 截止频率 |
-| `volume` | 音量 |
-| `modulation` | 调制 |
-| `tempo` | 速度 |
-| `pitch_string` | 音高字符串 |
-
----
-
-## 报错解决方案
-
-### 文件缺失
-
-如果遇到文件缺失错误，请尝试重新下载软件。
-
-### 程序无法运行
-
-如果程序可以打开但无法运行，请尝试重新下载或重新安装依赖。
-
-### 运行时错误
-
-如果遇到运行时错误，请：
-1. 检查 Python 版本是否为 3.10 或更高
-2. 检查依赖是否完整安装
-3. 尝试重新安装所有依赖
-4. 联系开发人员获取帮助
-
----
-
-## 相关法律条文
-
-- 本项目**自研代码**采用 MIT 许可证，完整协议内容请参阅 [LICENSE](LICENSE) 文件。
-- 本项目包含的**第三方代码与模型**版权归其原作者所有，使用、修改、再分发时请遵守各上游项目（见 [上游项目与致谢](#上游项目与致谢)）的许可证要求。
-- 任何对第三方成果的再分发均不得移除或篡改原作者的版权声明。
-
----
-
-## 贡献者
-
-### 自研部分开发
-
-- 钱思齐
-- L7
-
-### 意见部门
-
-- Teto-Kasane（QQ：テト普照大地, 3473850198）
-- 白糖の正义铃
-- 叽里咕噜说啥我要开始闯了
-- 少年?还是追逐?
-- 水山
-- 吟之和
-
-### 采样组
-
-- Leon Liu
-- ECHO
-- 皮塔豆子 pitabeans
-- 人淡如菊
-- 由奈_
-- (^Antipathy^)
-
-### UI 组
-
-- 白师傅
-- AAA足力健批发供应商
-- 星空
-
-### 音素器组
-
-- 地月系月球
-
-### 网页
-
-- Spinglan
-- Teto-Kasane
-
-### 自动音高组
-
-- Evidence"
-
-### 上游致谢
-
-渲染引擎、分离模型与声码器部分基于 [openhachimi/hifisampler](https://github.com/openhachimi/hifisampler)
-及其上游 [straycat](https://github.com/UtaUtaUtau/straycat)、[openvpi/vocoders](https://github.com/openvpi/vocoders) 二次开发，特此感谢原作者。
-
----
-
-## 许可证
-
-本项目采用 MIT 许可证，详见 [LICENSE](LICENSE) 文件。
+- [简体中文](README.zh-CN.md)
+- [日本語](README.ja.md)

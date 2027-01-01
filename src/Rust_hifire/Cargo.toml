@@ -1,5 +1,5 @@
 [package]
-name = "server_onnx_rs"
+name = "rust_hifire"
 version = "0.1.0"
 edition = "2024"
 
@@ -8,7 +8,7 @@ name = "e2s_engine"
 path = "src/lib.rs"
 
 [[bin]]
-name = "server_onnx_rs"
+name = "rust_hifire"
 path = "src/main.rs"
 
 [dependencies]

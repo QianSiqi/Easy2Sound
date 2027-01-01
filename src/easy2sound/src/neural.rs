@@ -50,24 +50,25 @@ pub fn default_dll_path() -> String {
         }
     }
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let runtime_name = format!("{}onnxruntime{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(d) = &exe_dir {
-        candidates.push(d.join("onnxruntime.dll"));
-        candidates.push(d.join(r"..\onnxruntime.dll"));
-        candidates.push(d.join(r"..\..\onnxruntime.dll"));
-        candidates.push(d.join(r"..\..\..\onnxruntime.dll"));
+        candidates.push(d.join(&runtime_name));
+        candidates.push(d.join("..").join(&runtime_name));
+        candidates.push(d.join("..").join("..").join(&runtime_name));
+        candidates.push(d.join("..").join("..").join("..").join(&runtime_name));
     }
-    candidates.push(PathBuf::from("onnxruntime.dll"));
-    candidates.push(PathBuf::from(r"..\onnxruntime.dll"));
-    candidates.push(PathBuf::from(r"src\onnxruntime.dll"));
-    candidates.push(PathBuf::from(r"src\server_onnx_rs\onnxruntime.dll"));
+    candidates.push(PathBuf::from(&runtime_name));
+    candidates.push(PathBuf::from("..").join(&runtime_name));
+    candidates.push(PathBuf::from("src").join(&runtime_name));
+    candidates.push(PathBuf::from("src").join("Rust_hifire").join(&runtime_name));
 
     for c in candidates {
         if c.exists() {
             return c.to_string_lossy().into_owned();
         }
     }
-    "onnxruntime.dll".to_string()
+    runtime_name
 }
 
 pub fn build_session<P: AsRef<Path>>(model_path: P) -> Result<Session, String> {
@@ -222,6 +223,10 @@ impl OnnxNeuralRenderer {
         voiced: &[f32],
         phone_positions: &[[f32; 2]],
         predict_pitch: bool,
+        breath: &[f32],
+        tension: &[f32],
+        gender: &[f32],
+        vibrato_cents: &[f32],
     ) -> Result<Vec<f32>, String> {
         let seq_len = midi.len();
         if seq_len == 0 {
@@ -321,6 +326,11 @@ impl OnnxNeuralRenderer {
 
             apply_f0_deviation(&mut midi_curve, &pred_dev, voiced, 0.35, 35.0);
         }
+        for i in 0..seq_len {
+            if voiced[i] > 0.0 {
+                midi_curve[i] += vibrato_cents.get(i).copied().unwrap_or(0.0) / 100.0;
+            }
+        }
 
         // 2. Build acoustic features
         let pitch_feats = build_pitch_features(&midi_curve, voiced);
@@ -409,6 +419,32 @@ impl OnnxNeuralRenderer {
             for m in 0..self.n_mels {
                 let idx = t * self.n_mels + m;
                 log_mel[idx] = x1[idx] * self.meta.mel_std[m] + self.meta.mel_mean[m];
+            }
+        }
+
+        // UTAU-style BRE/TEN/GEN expressions are applied to the generated mel envelope.
+        // The acoustic model has no trained expression inputs, so these are mild inference-time
+        // spectral controls: BRE adds upper-band air, TEN changes spectral tilt, GEN shifts formants.
+        if self.n_mels > 1 {
+            let source = log_mel.clone();
+            for t in 0..seq_len {
+                let bre = breath.get(t).copied().unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
+                let ten = tension.get(t).copied().unwrap_or(0.0).clamp(-100.0, 100.0) / 100.0;
+                let gender_norm = gender.get(t).copied().unwrap_or(0.0).clamp(-100.0, 100.0) / 100.0;
+                let shift_bins = gender_norm * 3.0;
+                for m in 0..self.n_mels {
+                    let source_m = (m as f32 + shift_bins).clamp(0.0, (self.n_mels - 1) as f32);
+                    let lo = source_m.floor() as usize;
+                    let hi = (lo + 1).min(self.n_mels - 1);
+                    let frac = source_m - lo as f32;
+                    let base = source[t * self.n_mels + lo] * (1.0 - frac)
+                        + source[t * self.n_mels + hi] * frac;
+                    let band = m as f32 / (self.n_mels - 1) as f32;
+                    let high = ((band - 0.48) / 0.52).clamp(0.0, 1.0);
+                    let tilt = ten * (band - 0.5) * 0.28;
+                    let air = bre * high * 0.18;
+                    log_mel[t * self.n_mels + m] = base + tilt + air;
+                }
             }
         }
 

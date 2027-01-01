@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-e2s_engine = { package = "server_onnx_rs", path = "../server_onnx_rs" }
+e2s_engine = { package = "rust_hifire", path = "../Rust_hifire" }
+easy2sound = { path = "../easy2sound" }
 eframe = "0.31"
 rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
 rfd = "0.15"

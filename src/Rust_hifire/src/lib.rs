@@ -40,31 +40,31 @@ fn search_bases(search_root: Option<&Path>) -> Vec<PathBuf> {
 
     if let Some(root) = search_root {
         push_unique(root.to_path_buf());
-        push_unique(root.join("server_onnx_rs"));
+        push_unique(root.join("Rust_hifire"));
         if let Some(p) = root.parent() {
             push_unique(p.to_path_buf());
-            push_unique(p.join("server_onnx_rs"));
+            push_unique(p.join("Rust_hifire"));
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
         push_unique(cwd.clone());
-        push_unique(cwd.join("server_onnx_rs"));
+        push_unique(cwd.join("Rust_hifire"));
         if let Some(p) = cwd.parent() {
             push_unique(p.to_path_buf());
-            push_unique(p.join("server_onnx_rs"));
+            push_unique(p.join("Rust_hifire"));
         }
     }
     if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(|x| x.to_path_buf())) {
         push_unique(d.clone());
         let p1 = d.join("..");
         push_unique(p1.clone());
-        push_unique(p1.join("server_onnx_rs"));
+        push_unique(p1.join("Rust_hifire"));
         let p2 = d.join("..").join("..");
         push_unique(p2.clone());
-        push_unique(p2.join("server_onnx_rs"));
+        push_unique(p2.join("Rust_hifire"));
         let p3 = d.join("..").join("..").join("..");
         push_unique(p3.clone());
-        push_unique(p3.join("server_onnx_rs"));
+        push_unique(p3.join("Rust_hifire"));
     }
     bases
 }
@@ -75,13 +75,14 @@ fn find_dll_path(bases: &[PathBuf]) -> String {
             return p;
         }
     }
+    let runtime_name = format!("{}onnxruntime{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
     for b in bases {
-        let c = b.join("onnxruntime.dll");
+        let c = b.join(&runtime_name);
         if c.exists() {
             return c.to_string_lossy().into_owned();
         }
     }
-    "onnxruntime.dll".to_string()
+    runtime_name
 }
 
 fn find_rel_file(bases: &[PathBuf], rel: &str) -> PathBuf {
@@ -95,10 +96,10 @@ fn find_rel_file(bases: &[PathBuf], rel: &str) -> PathBuf {
 }
 
 fn find_config_dir(bases: &[PathBuf]) -> PathBuf {
-    let model_rel = r"pc_nsf_hifigan_44.1k_hop512_128bin_2025.02\model.onnx";
+    let model_rel = PathBuf::from("pc_nsf_hifigan_44.1k_hop512_128bin_2025.02").join("model.onnx");
     // 优先选同时包含 config.yaml 与声码器模型的目录
     for b in bases {
-        if b.join("config.yaml").exists() && b.join(model_rel).exists() {
+        if b.join("config.yaml").exists() && b.join(&model_rel).exists() {
             return b.clone();
         }
     }
@@ -302,7 +303,7 @@ pub struct HttpBridge {
 impl HttpBridge {
     pub fn start(engine: Arc<Engine>, addr: &str) -> Result<Self, String> {
         let server = tiny_http::Server::http(addr)
-            .map_err(|e| format!("绑定 {addr} 失败（可能已被 server_onnx_rs.exe 占用）: {e}"))?;
+            .map_err(|e| format!("绑定 {addr} 失败（可能已被 Rust_hifire.exe 占用）: {e}"))?;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let flag_bg = Arc::clone(&stop_flag);
         let addr_owned = addr.to_string();

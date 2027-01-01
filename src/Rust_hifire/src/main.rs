@@ -1,13 +1,13 @@
-// server_onnx_rs — Rust 版 HifiSampler 服务器（onnxruntime 推理）
+// Rust_hifire — Rust 版 HifiSampler 服务器（onnxruntime 推理）
 // 用法：
-//   server_onnx_rs.exe            → HTTP 服务器（127.0.0.1:8572，兼容 UTAU resampler 协议）
-//   server_onnx_rs.exe "<args>"   → 命令行直接渲染（参数格式与 HTTP POST 相同）
+//   Rust_hifire.exe            → HTTP 服务器（127.0.0.1:8572，兼容 UTAU resampler 协议）
+//   Rust_hifire.exe "<args>"   → 命令行直接渲染（参数格式与 HTTP POST 相同）
 use std::time::Instant;
 
 use e2s_engine::{log, Engine};
 
 fn main() {
-    log::info("server_onnx_rs starting");
+    log::info("Rust_hifire starting");
 
     let engine = match Engine::init(None) {
         Ok(e) => e,
