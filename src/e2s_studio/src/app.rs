@@ -4,10 +4,12 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
+use serde::Deserialize;
 
 use e2s_engine::config::Config;
 use e2s_engine::{log as engine_log, Engine, HttpBridge};
@@ -31,26 +33,12 @@ use crate::synth::{
 };
 use crate::synth::AUDIO_TRACK_KEY_BIT;
 use crate::tracks_panel::{ArrTool, ArrangementState};
+use crate::theme::*;
 use crate::voicebank::{default_voicebank_dirs, scan_voicebanks, Voicebank, VoicebankSummary};
 
-// ── Matte Charcoal-Graphite DAW Palette (Cubase / SynthV Studio 2 / Ableton inspired) ──
-const BG_ROOT: Color32 = Color32::from_rgb(24, 25, 28);
-const BG_PANEL: Color32 = Color32::from_rgb(34, 36, 40);
-const BG_SUBBAR: Color32 = Color32::from_rgb(40, 42, 47);
-const BG_CTRL: Color32 = Color32::from_rgb(49, 52, 58);
-const BG_CTRL_HOVER: Color32 = Color32::from_rgb(62, 66, 74);
-const BORDER: Color32 = Color32::from_rgb(58, 61, 68);
-const BORDER_STRONG: Color32 = Color32::from_rgb(76, 80, 89);
-
-const ACCENT: Color32 = Color32::from_rgb(86, 144, 156); // muted steel-teal
-const ACCENT_ACTIVE_BG: Color32 = Color32::from_rgb(46, 68, 74);
 const ACCENT_AMBER: Color32 = Color32::from_rgb(214, 152, 74); // analog ochre (pitch curve)
 const ACCENT_SAGE: Color32 = Color32::from_rgb(96, 154, 122);
 const ACCENT_RED: Color32 = Color32::from_rgb(184, 90, 90);
-
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(220, 224, 230);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(151, 156, 166);
-const TEXT_MUTED: Color32 = Color32::from_rgb(106, 111, 120);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InspectorTab {
@@ -80,6 +68,27 @@ enum NeuralTrackEvent {
     Exported { job_id: u64, result: Result<PathBuf, String> },
     Done { job_id: u64, cancelled: bool },
     Failed { job_id: u64, message: String },
+}
+
+#[derive(Clone, Deserialize)]
+struct PluginEntry {
+    name: String,
+    executable: PathBuf,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct PluginConfigFile {
+    #[serde(default)]
+    plugins: Vec<PluginEntry>,
+}
+
+struct PluginFinished {
+    name: String,
+    track_idx: usize,
+    note_ids: Vec<u64>,
+    result: Result<Vec<Note>, String>,
 }
 
 pub struct StudioApp {
@@ -116,6 +125,8 @@ pub struct StudioApp {
     auto_pitch_style: AutoPitchStyle,
     auto_pitch_intensity: f32,
     lang: Lang,
+    theme_light: bool,
+    accent_rgb: [u8; 3],
 
     show_portrait: bool,
     custom_portrait_path: Option<PathBuf>,
@@ -147,6 +158,9 @@ pub struct StudioApp {
     neural_track_progress: (usize, usize),
     auto_render_snapshot: Option<Project>,
     auto_render_pending_since: Option<Instant>,
+    plugins: Vec<PluginEntry>,
+    plugin_rx: Option<Receiver<PluginFinished>>,
+    plugin_running: bool,
 
     playhead_ms: f32,
     follow_mode: FollowMode,
@@ -184,14 +198,14 @@ fn section_hdr(ui: &mut egui::Ui, title: &str) {
         Align2::LEFT_CENTER,
         title,
         FontId::proportional(10.0),
-        TEXT_MUTED,
+        theme_text_muted(),
     );
     p.line_segment(
         [
             Pos2::new(rect.left(), rect.bottom() - 1.0),
             Pos2::new(rect.right(), rect.bottom() - 1.0),
         ],
-        Stroke::new(1.0_f32, BORDER),
+        Stroke::new(1.0_f32, theme_border()),
     );
     ui.add_space(4.0);
 }
@@ -222,7 +236,7 @@ fn inline_slider_row(
             Align2::LEFT_CENTER,
             label,
             FontId::proportional(11.0),
-            if modified { TEXT_PRIMARY } else { TEXT_SECONDARY },
+            if modified { theme_text_primary() } else { theme_text_secondary() },
         );
         if lresp.on_hover_text("Double-click to reset").double_clicked() {
             *val = default_val;
@@ -248,7 +262,7 @@ fn inline_slider_row(
             Align2::RIGHT_CENTER,
             value_text,
             FontId::monospace(10.5),
-            if modified { ACCENT } else { TEXT_SECONDARY },
+            if modified { theme_accent() } else { theme_text_secondary() },
         );
         if vresp.on_hover_text("Double-click to reset").double_clicked() {
             *val = default_val;
@@ -264,11 +278,11 @@ fn wave_icon_btn(ui: &mut egui::Ui, active: bool) -> egui::Response {
     let hovered = resp.hovered();
     let p = ui.painter();
     let (bg, border, fg) = if active {
-        (ACCENT_ACTIVE_BG, ACCENT, TEXT_PRIMARY)
+        (theme_accent_active_bg(), theme_accent(), theme_text_primary())
     } else if hovered {
-        (BG_CTRL_HOVER, BORDER_STRONG, TEXT_SECONDARY)
+        (theme_bg_ctrl_hover(), theme_border_strong(), theme_text_secondary())
     } else {
-        (Color32::TRANSPARENT, BORDER, TEXT_MUTED)
+        (Color32::TRANSPARENT, theme_border(), theme_text_muted())
     };
     p.rect_filled(rect, CornerRadius::same(3), bg);
     p.rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0_f32, border), StrokeKind::Inside);
@@ -288,9 +302,9 @@ fn rail_tab_icon_btn(ui: &mut egui::Ui, tab: InspectorTab, active: bool) -> egui
     let hovered = resp.hovered();
     let p = ui.painter();
     let bg = if active {
-        ACCENT_ACTIVE_BG
+        theme_accent_active_bg()
     } else if hovered {
-        BG_CTRL_HOVER
+        theme_bg_ctrl_hover()
     } else {
         Color32::TRANSPARENT
     };
@@ -302,15 +316,15 @@ fn rail_tab_icon_btn(ui: &mut egui::Ui, tab: InspectorTab, active: bool) -> egui
                 Pos2::new(rect.right() + 4.5, rect.bottom() - 6.0),
             ),
             0.0,
-            ACCENT,
+            theme_accent(),
         );
     }
     let fg = if active {
-        TEXT_PRIMARY
+        theme_text_primary()
     } else if hovered {
         Color32::from_rgb(205, 210, 218)
     } else {
-        TEXT_SECONDARY
+        theme_text_secondary()
     };
     let c = rect.center();
     let st = Stroke::new(1.7_f32, fg);
@@ -349,9 +363,9 @@ fn close_icon_btn(ui: &mut egui::Ui) -> egui::Response {
     let hovered = resp.hovered();
     let p = ui.painter();
     if hovered {
-        p.rect_filled(rect, CornerRadius::same(3), BG_CTRL_HOVER);
+        p.rect_filled(rect, CornerRadius::same(3), theme_bg_ctrl_hover());
     }
-    let fg = if hovered { TEXT_PRIMARY } else { TEXT_MUTED };
+    let fg = if hovered { theme_text_primary() } else { theme_text_muted() };
     let c = rect.center();
     p.line_segment([Pos2::new(c.x - 5.0, c.y - 5.0), Pos2::new(c.x + 5.0, c.y + 5.0)], Stroke::new(1.7_f32, fg));
     p.line_segment([Pos2::new(c.x + 5.0, c.y - 5.0), Pos2::new(c.x - 5.0, c.y + 5.0)], Stroke::new(1.7_f32, fg));
@@ -365,26 +379,26 @@ fn transport_icon_btn(ui: &mut egui::Ui, kind: &str, active: bool, enabled: bool
     let bg = if active {
         Color32::from_rgb(92, 46, 46)
     } else if hovered {
-        BG_CTRL_HOVER
+        theme_bg_ctrl_hover()
     } else {
-        BG_CTRL
+        theme_bg_ctrl()
     };
     let border = if active {
         ACCENT_RED
     } else if hovered {
-        BORDER_STRONG
+        theme_border_strong()
     } else {
-        BORDER
+        theme_border()
     };
     p.rect_filled(rect, CornerRadius::same(3), bg);
     p.rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0_f32, border), StrokeKind::Inside);
 
     let fg = if !enabled {
-        TEXT_MUTED
+        theme_text_muted()
     } else if active {
         Color32::from_rgb(235, 195, 195)
     } else {
-        TEXT_PRIMARY
+        theme_text_primary()
     };
     let c = rect.center();
     match kind {
@@ -403,7 +417,7 @@ fn transport_icon_btn(ui: &mut egui::Ui, kind: &str, active: bool, enabled: bool
                 Pos2::new(c.x - 4.8, c.y + 6.6),
                 Pos2::new(c.x + 6.6, c.y),
             ];
-            p.add(egui::Shape::convex_polygon(tri, if enabled { ACCENT_SAGE } else { TEXT_MUTED }, Stroke::NONE));
+            p.add(egui::Shape::convex_polygon(tri, if enabled { ACCENT_SAGE } else { theme_text_muted() }, Stroke::NONE));
         }
         "stop" => {
             p.rect_filled(Rect::from_center_size(c, Vec2::splat(11.0)), CornerRadius::same(1), fg);
@@ -435,15 +449,15 @@ fn tool_icon_btn(ui: &mut egui::Ui, tool: ToolMode, active: bool) -> egui::Respo
                 Color32::from_rgb(245, 200, 128),
             )
         } else {
-            (ACCENT_ACTIVE_BG, ACCENT, TEXT_PRIMARY)
+            (theme_accent_active_bg(), theme_accent(), theme_text_primary())
         }
     } else if hovered {
-        (BG_CTRL_HOVER, BORDER_STRONG, TEXT_PRIMARY)
+        (theme_bg_ctrl_hover(), theme_border_strong(), theme_text_primary())
     } else {
         (
             Color32::TRANSPARENT,
-            BORDER,
-            if is_pitch { ACCENT_AMBER } else { TEXT_SECONDARY },
+            theme_border(),
+            if is_pitch { ACCENT_AMBER } else { theme_text_secondary() },
         )
     };
     p.rect_filled(rect, CornerRadius::same(3), bg);
@@ -515,11 +529,11 @@ fn magnet_icon_btn(ui: &mut egui::Ui, active: bool) -> egui::Response {
     let hovered = resp.hovered();
     let p = ui.painter();
     let (bg, border, fg) = if active {
-        (ACCENT_ACTIVE_BG, ACCENT, TEXT_PRIMARY)
+        (theme_accent_active_bg(), theme_accent(), theme_text_primary())
     } else if hovered {
-        (BG_CTRL_HOVER, BORDER_STRONG, TEXT_SECONDARY)
+        (theme_bg_ctrl_hover(), theme_border_strong(), theme_text_secondary())
     } else {
-        (Color32::TRANSPARENT, BORDER, TEXT_MUTED)
+        (Color32::TRANSPARENT, theme_border(), theme_text_muted())
     };
     p.rect_filled(rect, CornerRadius::same(3), bg);
     p.rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0_f32, border), StrokeKind::Inside);
@@ -534,7 +548,7 @@ fn magnet_icon_btn(ui: &mut egui::Ui, active: bool) -> egui::Response {
     }
     pts.push(Pos2::new(c.x + 5.2, c.y - 6.0));
     p.add(egui::Shape::line(pts, Stroke::new(2.4_f32, fg)));
-    let cap_col = if active { ACCENT } else { fg };
+    let cap_col = if active { theme_accent() } else { fg };
     p.line_segment([Pos2::new(c.x - 5.2, c.y - 6.8), Pos2::new(c.x - 5.2, c.y - 3.6)], Stroke::new(2.6_f32, cap_col));
     p.line_segment([Pos2::new(c.x + 5.2, c.y - 6.8), Pos2::new(c.x + 5.2, c.y - 3.6)], Stroke::new(2.6_f32, cap_col));
     resp
@@ -543,14 +557,14 @@ fn magnet_icon_btn(ui: &mut egui::Ui, active: bool) -> egui::Response {
 fn flat_choice_btn(ui: &mut egui::Ui, label: &str, active: bool, accent: Color32) -> bool {
     let txt = RichText::new(label)
         .size(11.0)
-        .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY });
+        .color(if active { theme_text_primary() } else { theme_text_secondary() });
     let btn = egui::Button::new(txt)
         .fill(if active {
             Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44)
         } else {
-            BG_CTRL
+            theme_bg_ctrl()
         })
-        .stroke(Stroke::new(1.0_f32, if active { accent } else { BORDER }))
+        .stroke(Stroke::new(1.0_f32, if active { accent } else { theme_border() }))
         .corner_radius(CornerRadius::same(2));
     ui.add_sized([ui.available_width(), 22.0], btn).clicked()
 }
@@ -658,6 +672,29 @@ fn executable_cache_file(prefix: &str) -> Result<PathBuf, String> {
     let cache_dir = exe_dir.join("cache");
     std::fs::create_dir_all(&cache_dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
     Ok(cache_dir.join(format!("{prefix}_{}.e2s", std::process::id())))
+}
+
+fn plugin_config_path() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("获取程序目录失败: {e}"))?;
+    let exe_dir = exe.parent().ok_or_else(|| "无法确定程序目录".to_string())?;
+    Ok(exe_dir.join("Plugins").join("plugins.json"))
+}
+
+fn load_plugins() -> Result<Vec<PluginEntry>, String> {
+    let config_path = plugin_config_path()?;
+    if !config_path.is_file() { return Ok(Vec::new()); }
+    let raw = std::fs::read_to_string(&config_path)
+        .map_err(|e| format!("读取插件配置失败: {e}"))?;
+    let mut config: PluginConfigFile = serde_json::from_str(&raw)
+        .map_err(|e| format!("解析插件配置失败: {e}"))?;
+    let base = config_path.parent().ok_or_else(|| "插件配置路径无效".to_string())?;
+    for plugin in &mut config.plugins {
+        if plugin.executable.is_relative() {
+            plugin.executable = base.join(&plugin.executable);
+        }
+    }
+    config.plugins.retain(|plugin| !plugin.name.trim().is_empty());
+    Ok(config.plugins)
 }
 
 fn parse_e2s_with_phonemer(
@@ -776,9 +813,8 @@ fn import_score_via_cache(path: &Path) -> Result<Project, String> {
 impl StudioApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_cjk_fonts(&cc.egui_ctx);
-        apply_studio_theme(&cc.egui_ctx);
-
         let prefs = load_prefs();
+        apply_studio_theme(&cc.egui_ctx, prefs.theme.eq_ignore_ascii_case("light"), prefs.accent_rgb);
         let acoustic_models = discover_acoustic_models();
         let preferred_model = prefs.acoustic_model_dir.as_deref().map(PathBuf::from)
             .filter(|path| path.is_dir())
@@ -867,6 +903,8 @@ impl StudioApp {
             auto_pitch_style: AutoPitchStyle::Pop,
             auto_pitch_intensity: 1.0,
             lang: prefs.lang,
+            theme_light: prefs.theme.eq_ignore_ascii_case("light"),
+            accent_rgb: prefs.accent_rgb,
             show_portrait: prefs.show_portrait,
             custom_portrait_path,
             portrait_opacity: prefs.portrait_opacity.clamp(0.05, 0.90),
@@ -896,6 +934,9 @@ impl StudioApp {
             neural_track_progress: (0, 0),
             auto_render_snapshot: None,
             auto_render_pending_since: None,
+            plugins: load_plugins().unwrap_or_default(),
+            plugin_rx: None,
+            plugin_running: false,
             playhead_ms: 0.0,
             follow_mode: FollowMode::SmoothCenter,
             follow_paused_by_user: false,
@@ -1405,6 +1446,94 @@ impl StudioApp {
         }
     }
 
+    fn run_plugin(&mut self, plugin: PluginEntry, ctx: &egui::Context) {
+        if self.plugin_running {
+            self.status_msg = "A plugin is already running".into();
+            return;
+        }
+        let track_idx = self.project.active_track;
+        let Some(track) = self.project.tracks.get(track_idx).cloned() else { return; };
+        let selected: HashSet<u64> = self.piano.selected.iter().copied().collect();
+        let mut selected_notes: Vec<_> = track.notes.iter()
+            .filter(|note| selected.contains(&note.id) && !is_sil_note(note))
+            .cloned()
+            .collect();
+        selected_notes.sort_by_key(|note| (note.pos_tick, note.id));
+        if selected_notes.is_empty() {
+            self.status_msg = "Select one or more notes before running a plugin".into();
+            return;
+        }
+
+        let note_ids: Vec<u64> = selected_notes.iter().map(|note| note.id).collect();
+        let mut plugin_track = track;
+        plugin_track.notes = selected_notes;
+        let mut plugin_project = self.project.clone();
+        plugin_project.tracks = vec![plugin_track];
+        plugin_project.active_track = 0;
+        plugin_project.audio_tracks.clear();
+        let cache_path = match executable_cache_file("plugin_edit") {
+            Ok(path) => path,
+            Err(error) => { self.status_msg = error; return; }
+        };
+        if let Err(error) = plugin_project.save_e2s(&cache_path) {
+            self.status_msg = format!("Could not create plugin E2S cache: {error}");
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        self.plugin_rx = Some(rx);
+        self.plugin_running = true;
+        let name = plugin.name.clone();
+        self.status_msg = format!("Running plugin: {}", plugin.name);
+        let ctx_bg = ctx.clone();
+        let worker_name = name.clone();
+        let spawn_result = std::thread::Builder::new().name("e2s-plugin-runner".into()).spawn(move || {
+            let result = (|| -> Result<Vec<Note>, String> {
+                if !plugin.executable.is_file() {
+                    return Err(format!("Plugin executable not found: {}", plugin.executable.display()));
+                }
+                let cache_arg = cache_path.to_string_lossy().into_owned();
+                let has_placeholder = plugin.args.iter().any(|arg| arg.contains("{e2s}"));
+                let mut command = Command::new(&plugin.executable);
+                for arg in &plugin.args {
+                    command.arg(arg.replace("{e2s}", &cache_arg));
+                }
+                if !has_placeholder { command.arg(&cache_path); }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    command.creation_flags(0x0800_0000);
+                }
+                let output = command.output()
+                    .map_err(|e| format!("启动插件失败: {e}"))?;
+                if !output.status.success() {
+                    let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    return Err(if detail.is_empty() {
+                        format!("插件退出码: {}", output.status)
+                    } else {
+                        format!("插件失败: {detail}")
+                    });
+                }
+                let edited = Project::import_e2s(&cache_path)?;
+                let notes: Vec<Note> = edited.active_track().notes.iter()
+                    .filter(|note| !is_sil_note(note))
+                    .cloned()
+                    .collect();
+                if notes.len() != note_ids.len() {
+                    return Err(format!("插件改动了音符数量（{} → {}），无法安全合并", note_ids.len(), notes.len()));
+                }
+                Ok(notes)
+            })();
+            let _ = tx.send(PluginFinished { name: worker_name, track_idx, note_ids, result });
+            ctx_bg.request_repaint();
+        });
+        if let Err(error) = spawn_result {
+            self.plugin_running = false;
+            self.plugin_rx = None;
+            self.status_msg = format!("Could not start plugin worker: {error}");
+        }
+    }
+
     fn save_ui_prefs(&self) {
         save_prefs(&UiPrefs {
             lang: self.lang,
@@ -1418,6 +1547,8 @@ impl StudioApp {
             acoustic_model_dir: self.acoustic_model_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
             vocoder_path: self.vocoder_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
             phonemer_path: self.phonemer_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            theme: if self.theme_light { "light".into() } else { "dark".into() },
+            accent_rgb: self.accent_rgb,
         });
     }
 
@@ -1679,6 +1810,49 @@ impl StudioApp {
     }
 
     fn poll_async(&mut self, ctx: &egui::Context) {
+        let plugin_events: Vec<PluginFinished> = self.plugin_rx.as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        for event in plugin_events {
+            self.plugin_running = false;
+            self.plugin_rx = None;
+            match event.result {
+                Ok(updated_notes) => {
+                    if event.track_idx >= self.project.tracks.len() || event.note_ids.len() != updated_notes.len() {
+                        self.status_msg = "Plugin result no longer matches the current track".into();
+                        continue;
+                    }
+                    let undo_snapshot = self.project.clone();
+                    let target = &mut self.project.tracks[event.track_idx].notes;
+                    for (note_id, updated) in event.note_ids.iter().zip(updated_notes) {
+                        if let Some(note) = target.iter_mut().find(|note| note.id == *note_id) {
+                            note.pos_tick = updated.pos_tick;
+                            note.dur_tick = updated.dur_tick;
+                            note.tone = updated.tone;
+                            note.lyric = updated.lyric;
+                            note.phoneme = updated.phoneme;
+                            note.velocity = updated.velocity;
+                            note.dynamics = updated.dynamics;
+                            note.breath_hb = updated.breath_hb;
+                            note.tension_ht = updated.tension_ht;
+                            note.gender_g = updated.gender_g;
+                            note.pitch_points = updated.pitch_points;
+                            note.vibrato = updated.vibrato;
+                        }
+                    }
+                    if self.project != undo_snapshot {
+                        self.undo_stack.push(undo_snapshot);
+                        if self.undo_stack.len() > 60 { self.undo_stack.remove(0); }
+                        self.redo_stack.clear();
+                    }
+                    self.project.sort_active_notes();
+                    self.piano.selected = event.note_ids.into_iter().collect();
+                    self.status_msg = format!("Plugin applied: {}", event.name);
+                }
+                Err(error) => self.status_msg = format!("Plugin {} failed: {error}", event.name),
+            }
+        }
+
         let neural_events: Vec<NeuralTrackEvent> = self.neural_track_rx.as_ref()
             .map(|rx| rx.try_iter().collect())
             .unwrap_or_default();
@@ -2167,9 +2341,9 @@ impl StudioApp {
             .exact_height(26.0)
             .frame(
                 egui::Frame::new()
-                    .fill(BG_PANEL)
+                    .fill(theme_bg_panel())
                     .inner_margin(Margin::symmetric(8, 2))
-                    .stroke(Stroke::new(1.0_f32, BORDER)),
+                    .stroke(Stroke::new(1.0_f32, theme_border())),
             )
             .show(ctx, |ui| {
                 // Make top-level menu buttons completely flat (native DAW menu bar feel)
@@ -2178,12 +2352,12 @@ impl StudioApp {
                     v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
                     v.widgets.inactive.bg_fill = Color32::TRANSPARENT;
                     v.widgets.inactive.bg_stroke = Stroke::NONE;
-                    v.widgets.hovered.weak_bg_fill = BG_CTRL_HOVER;
-                    v.widgets.hovered.bg_fill = BG_CTRL_HOVER;
+                    v.widgets.hovered.weak_bg_fill = theme_bg_ctrl_hover();
+                    v.widgets.hovered.bg_fill = theme_bg_ctrl_hover();
                     v.widgets.hovered.bg_stroke = Stroke::NONE;
                     v.widgets.hovered.corner_radius = CornerRadius::same(2);
-                    v.widgets.open.weak_bg_fill = BG_CTRL_HOVER;
-                    v.widgets.open.bg_fill = BG_CTRL_HOVER;
+                    v.widgets.open.weak_bg_fill = theme_bg_ctrl_hover();
+                    v.widgets.open.bg_fill = theme_bg_ctrl_hover();
                     v.widgets.open.bg_stroke = Stroke::NONE;
                     v.widgets.open.corner_radius = CornerRadius::same(2);
                 }
@@ -2191,7 +2365,7 @@ impl StudioApp {
                 ui.spacing_mut().item_spacing.x = 2.0;
 
                 ui.horizontal_centered(|ui| {
-                    ui.label(RichText::new("E2S").strong().size(11.5).color(ACCENT));
+                    ui.label(RichText::new("E2S").strong().size(11.5).color(theme_accent()));
                     ui.add_space(4.0);
                     ui.separator();
                     ui.add_space(2.0);
@@ -2260,6 +2434,33 @@ impl StudioApp {
                             ui.close_menu();
                         }
                         ui.separator();
+                    });
+
+                    ui.menu_button(tr(l, "Plugins", "插件", "プラグイン"), |ui| {
+                        let plugins = self.plugins.clone();
+                        if plugins.is_empty() {
+                            ui.label(tr(l, "No plugins configured", "尚未配置插件", "プラグイン未設定"));
+                        }
+                        for plugin in plugins {
+                            if ui.button(&plugin.name).clicked() {
+                                self.run_plugin(plugin, ui.ctx());
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button(tr(l, "Reload plugin list", "重新加载插件列表", "一覧を再読み込み")).clicked() {
+                            match load_plugins() {
+                                Ok(plugins) => {
+                                    self.plugins = plugins;
+                                    self.status_msg = format!("Loaded {} plugins", self.plugins.len());
+                                }
+                                Err(error) => self.status_msg = error,
+                            }
+                            ui.close_menu();
+                        }
+                        if let Ok(config_path) = plugin_config_path() {
+                            ui.label(RichText::new(config_path.display().to_string()).size(9.0).color(theme_text_muted()));
+                        }
                     });
 
                     ui.menu_button(tr(l, "Edit", "编辑", "編集"), |ui| {
@@ -2338,6 +2539,51 @@ impl StudioApp {
                                         self.card_order.retain(|t| *t != tab);
                                     }
                                 }
+                            }
+                        });
+                        ui.menu_button(tr(l, "Appearance", "外观", "外観"), |ui| {
+                            let mut changed = false;
+                            ui.label(tr(l, "Theme", "主题", "テーマ"));
+                            ui.horizontal(|ui| {
+                                if ui.selectable_label(!self.theme_light, tr(l, "Dark", "深色", "ダーク")).clicked() {
+                                    self.theme_light = false;
+                                    changed = true;
+                                }
+                                if ui.selectable_label(self.theme_light, tr(l, "Light", "浅色", "ライト")).clicked() {
+                                    self.theme_light = true;
+                                    changed = true;
+                                }
+                            });
+                            ui.separator();
+                            ui.label(tr(l, "Theme color", "主题色", "テーマカラー"));
+                            ui.horizontal_wrapped(|ui| {
+                                for (name, rgb) in [
+                                    ("Teal", [86, 144, 156]),
+                                    ("Blue", [70, 126, 214]),
+                                    ("Violet", [142, 105, 204]),
+                                    ("Rose", [207, 100, 128]),
+                                    ("Orange", [218, 135, 65]),
+                                    ("Green", [77, 158, 112]),
+                                    ("Red", [202, 82, 82]),
+                                    ("Gold", [194, 156, 65]),
+                                ] {
+                                    let selected = self.accent_rgb == rgb;
+                                    let color = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                    let response = ui.add(
+                                        egui::Button::new(" ")
+                                            .min_size(Vec2::new(22.0, 20.0))
+                                            .fill(color)
+                                            .stroke(Stroke::new(if selected { 2.0_f32 } else { 1.0_f32 }, if selected { theme_text_primary() } else { theme_border() })),
+                                    ).on_hover_text(name);
+                                    if response.clicked() {
+                                        self.accent_rgb = rgb;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            if changed {
+                                apply_studio_theme(ui.ctx(), self.theme_light, self.accent_rgb);
+                                self.save_ui_prefs();
                             }
                         });
                         ui.separator();
@@ -2419,7 +2665,7 @@ impl StudioApp {
                             }
                         }
                         ui.separator();
-                        ui.label(RichText::new(tr(l, "Strength", "强度", "強さ")).size(10.5).color(TEXT_MUTED));
+                        ui.label(RichText::new(tr(l, "Strength", "强度", "強さ")).size(10.5).color(theme_text_muted()));
                         for (val, lbl) in [(0.7_f32, "70%"), (1.0, "100%"), (1.4, "140%")] {
                             if ui.selectable_label((self.auto_pitch_intensity - val).abs() < 0.05, lbl).clicked() {
                                 self.auto_pitch_intensity = val;
@@ -2536,17 +2782,17 @@ impl StudioApp {
                         } else if self.engine_error.is_some() {
                             ("ERR".into(), ACCENT_RED)
                         } else {
-                            ("INIT".into(), TEXT_MUTED)
+                            ("INIT".into(), theme_text_muted())
                         };
                         ui.add_space(4.0);
-                        ui.label(RichText::new(lbl).monospace().size(10.5).color(TEXT_SECONDARY));
+                        ui.label(RichText::new(lbl).monospace().size(10.5).color(theme_text_secondary()));
                         let (dr, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                         ui.painter().circle_filled(dr.center(), 3.0, col);
                         ui.add_space(6.0);
                         ui.separator();
                         ui.add_space(2.0);
                         ui.menu_button(
-                            RichText::new(format!("{} ▾", self.lang.code())).size(10.5).color(TEXT_SECONDARY),
+                            RichText::new(format!("{} ▾", self.lang.code())).size(10.5).color(theme_text_secondary()),
                             |ui| {
                                 for lg in Lang::ALL {
                                     if ui.selectable_label(self.lang == lg, lg.display_name()).clicked() {
@@ -2569,9 +2815,9 @@ impl StudioApp {
             .exact_height(38.0)
             .frame(
                 egui::Frame::new()
-                    .fill(BG_SUBBAR)
+                    .fill(theme_bg_subbar())
                     .inner_margin(Margin::symmetric(10, 4))
-                    .stroke(Stroke::new(1.0_f32, BORDER)),
+                    .stroke(Stroke::new(1.0_f32, theme_border())),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -2621,13 +2867,13 @@ impl StudioApp {
                         RichText::new(format_timecode(self.playhead_ms))
                             .monospace()
                             .size(13.0)
-                            .color(TEXT_PRIMARY),
+                            .color(theme_text_primary()),
                     );
                     ui.add_space(6.0);
                     ui.separator();
                     ui.add_space(4.0);
 
-                    ui.label(RichText::new("BPM").size(10.5).color(TEXT_MUTED));
+                    ui.label(RichText::new("BPM").size(10.5).color(theme_text_muted()));
                     ui.add(
                         egui::DragValue::new(&mut self.project.bpm)
                             .range(30.0..=300.0)
@@ -2638,7 +2884,7 @@ impl StudioApp {
                         RichText::new(format!("{}/4", self.project.beats_per_bar.max(1)))
                             .monospace()
                             .size(11.0)
-                            .color(TEXT_SECONDARY),
+                            .color(theme_text_secondary()),
                     );
 
                     ui.add_space(6.0);
@@ -2651,9 +2897,9 @@ impl StudioApp {
                         (tr(l, "Follow: Paused", "跟随: 暂停", "追従: 一時停止"), ACCENT_AMBER)
                     } else {
                         let c = match self.follow_mode {
-                            FollowMode::SmoothCenter => ACCENT,
-                            FollowMode::Page => TEXT_SECONDARY,
-                            FollowMode::Off => TEXT_MUTED,
+                            FollowMode::SmoothCenter => theme_accent(),
+                            FollowMode::Page => theme_text_secondary(),
+                            FollowMode::Off => theme_text_muted(),
                         };
                         (self.follow_mode.label_i18n(l), c)
                     };
@@ -2671,14 +2917,14 @@ impl StudioApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let pct = format!("{}%", (self.master_volume * 100.0).round() as i32);
-                        ui.label(RichText::new(pct).monospace().size(10.5).color(TEXT_SECONDARY));
+                        ui.label(RichText::new(pct).monospace().size(10.5).color(theme_text_secondary()));
                         let old_w = ui.spacing().slider_width;
                         ui.spacing_mut().slider_width = 88.0;
                         if ui.add(egui::Slider::new(&mut self.master_volume, 0.0..=1.5).show_value(false)).changed() {
                             self.audio.set_volume(self.master_volume);
                         }
                         ui.spacing_mut().slider_width = old_w;
-                        ui.label(RichText::new(tr(l, "Out", "输出", "出力")).size(10.5).color(TEXT_MUTED));
+                        ui.label(RichText::new(tr(l, "Out", "输出", "出力")).size(10.5).color(theme_text_muted()));
                     });
                 });
             });
@@ -2709,9 +2955,9 @@ impl StudioApp {
             .exact_width(46.0)
             .frame(
                 egui::Frame::new()
-                    .fill(BG_PANEL)
+                    .fill(theme_bg_panel())
                     .inner_margin(Margin::symmetric(5, 8))
-                    .stroke(Stroke::new(1.0_f32, BORDER)),
+                    .stroke(Stroke::new(1.0_f32, theme_border())),
             )
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
@@ -2805,7 +3051,7 @@ impl StudioApp {
                     ui.set_opacity(anim);
                     egui::Frame::new()
                         .fill(Color32::from_rgb(36, 38, 43))
-                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                        .stroke(Stroke::new(1.0_f32, theme_border_strong()))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(Margin::ZERO)
                         .shadow(egui::Shadow {
@@ -2824,14 +3070,14 @@ impl StudioApp {
                             ui.painter().rect_filled(
                                 hdr_rect,
                                 CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 },
-                                BG_SUBBAR,
+                                theme_bg_subbar(),
                             );
                             ui.painter().text(
                                 Pos2::new(hdr_rect.left() + 10.0, hdr_rect.center().y),
                                 Align2::LEFT_CENTER,
                                 title,
                                 FontId::proportional(11.5),
-                                TEXT_PRIMARY,
+                                theme_text_primary(),
                             );
                             let close_rect = Rect::from_center_size(
                                 Pos2::new(hdr_rect.right() - 15.0, hdr_rect.center().y),
@@ -2839,9 +3085,9 @@ impl StudioApp {
                             );
                             let close_resp = ui.interact(close_rect, egui::Id::new((id_str, "close")), Sense::click());
                             if close_resp.hovered() {
-                                ui.painter().rect_filled(close_rect, CornerRadius::same(3), BG_CTRL_HOVER);
+                                ui.painter().rect_filled(close_rect, CornerRadius::same(3), theme_bg_ctrl_hover());
                             }
-                            let c_fg = if close_resp.hovered() { TEXT_PRIMARY } else { TEXT_MUTED };
+                            let c_fg = if close_resp.hovered() { theme_text_primary() } else { theme_text_muted() };
                             let cc = close_rect.center();
                             ui.painter().line_segment([Pos2::new(cc.x - 5.0, cc.y - 5.0), Pos2::new(cc.x + 5.0, cc.y + 5.0)], Stroke::new(1.6_f32, c_fg));
                             ui.painter().line_segment([Pos2::new(cc.x + 5.0, cc.y - 5.0), Pos2::new(cc.x - 5.0, cc.y + 5.0)], Stroke::new(1.6_f32, c_fg));
@@ -2850,7 +3096,7 @@ impl StudioApp {
                             }
                             ui.painter().line_segment(
                                 [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
-                                Stroke::new(1.0_f32, BORDER),
+                                Stroke::new(1.0_f32, theme_border()),
                             );
 
                             // Scrollable fixed-size body
@@ -2937,18 +3183,18 @@ impl StudioApp {
         let l = self.lang;
         section_hdr(ui, tr(l, "PRESETS", "预设", "プリセット"));
         ui.columns(2, |cols| {
-            if flat_choice_btn(&mut cols[0], tr(l, "Balanced", "平衡", "バランス"), active_preset == Some("universal"), ACCENT) {
+            if flat_choice_btn(&mut cols[0], tr(l, "Balanced", "平衡", "バランス"), active_preset == Some("universal"), theme_accent()) {
                 self.apply_preset("universal");
             }
-            if flat_choice_btn(&mut cols[1], tr(l, "Bright", "明亮", "ブライト"), active_preset == Some("airy"), ACCENT) {
+            if flat_choice_btn(&mut cols[1], tr(l, "Bright", "明亮", "ブライト"), active_preset == Some("airy"), theme_accent()) {
                 self.apply_preset("airy");
             }
         });
         ui.columns(2, |cols| {
-            if flat_choice_btn(&mut cols[0], tr(l, "Soft", "柔和", "ソフト"), active_preset == Some("soft"), ACCENT) {
+            if flat_choice_btn(&mut cols[0], tr(l, "Soft", "柔和", "ソフト"), active_preset == Some("soft"), theme_accent()) {
                 self.apply_preset("soft");
             }
-            if flat_choice_btn(&mut cols[1], tr(l, "Raw", "原声", "原音"), active_preset == Some("raw"), ACCENT) {
+            if flat_choice_btn(&mut cols[1], tr(l, "Raw", "原声", "原音"), active_preset == Some("raw"), theme_accent()) {
                 self.apply_preset("raw");
             }
         });
@@ -2963,7 +3209,7 @@ impl StudioApp {
         changed |= inline_slider_row(ui, tr(l, "Denoise", "降噪", "ノイズ"), &mut self.dsp_cfg.denoise_strength, 0.0..=3.0, s3, 1.6);
 
         section_hdr(ui, tr(l, "ADV", "高级", "詳細"));
-        egui::CollapsingHeader::new(RichText::new(tr(l, "Filter / Loop / Cushion", "滤波 / 循环 / 高音柔化", "フィルタ / ループ / 高音")).size(11.0).color(TEXT_SECONDARY))
+        egui::CollapsingHeader::new(RichText::new(tr(l, "Filter / Loop / Cushion", "滤波 / 循环 / 高音柔化", "フィルタ / ループ / 高音")).size(11.0).color(theme_text_secondary()))
             .default_open(false)
             .show(ui, |ui| {
                 ui.add_space(2.0);
@@ -2992,9 +3238,9 @@ impl StudioApp {
 
         ui.add_space(10.0);
         ui.columns(2, |cols| {
-            let apply_btn = egui::Button::new(RichText::new(tr(l, "Apply", "应用", "適用")).size(11.0).color(TEXT_PRIMARY))
-                .fill(ACCENT_ACTIVE_BG)
-                .stroke(Stroke::new(1.0_f32, ACCENT))
+            let apply_btn = egui::Button::new(RichText::new(tr(l, "Apply", "应用", "適用")).size(11.0).color(theme_text_primary()))
+                .fill(theme_accent_active_bg())
+                .stroke(Stroke::new(1.0_f32, theme_accent()))
                 .corner_radius(CornerRadius::same(2));
             if cols[0].add_sized([cols[0].available_width(), 24.0], apply_btn).clicked() {
                 let only_sel = !self.piano.selected.is_empty();
@@ -3022,7 +3268,7 @@ impl StudioApp {
         ui.label(
             RichText::new(tr(l, "Live DSP · Save writes shared config.yaml", "实时生效 · 保存写入共享 config.yaml", "即時反映 · 保存で config.yaml 更新"))
                 .size(10.0)
-                .color(TEXT_MUTED),
+                .color(theme_text_muted()),
         );
     }
 
@@ -3030,11 +3276,11 @@ impl StudioApp {
         let l = self.lang;
         if self.piano.selected.is_empty() {
             section_hdr(ui, tr(l, "SELECTION", "选择", "選択"));
-            ui.label(RichText::new(tr(l, "No note selected", "未选中音符", "ノート未選択")).size(11.5).color(TEXT_SECONDARY));
+            ui.label(RichText::new(tr(l, "No note selected", "未选中音符", "ノート未選択")).size(11.5).color(theme_text_secondary()));
             ui.label(
                 RichText::new(tr(l, "Click note · Ctrl multi · Dbl-click lyric", "单击选中 · Ctrl 多选 · 双击改词", "クリック選択 · Ctrl複数 · ダブルクリック歌詞"))
                     .size(10.0)
-                    .color(TEXT_MUTED),
+                    .color(theme_text_muted()),
             );
 
             section_hdr(ui, tr(l, "PITCH", "音高", "ピッチ"));
@@ -3043,7 +3289,7 @@ impl StudioApp {
                 RichText::new(format!("PIT: {pts_len} pts"))
                     .monospace()
                     .size(10.5)
-                    .color(if pts_len > 0 { ACCENT_AMBER } else { TEXT_MUTED }),
+                    .color(if pts_len > 0 { ACCENT_AMBER } else { theme_text_muted() }),
             );
             ui.add_space(2.0);
             ui.columns(2, |cols| {
@@ -3056,7 +3302,7 @@ impl StudioApp {
                     self.piano.tool = ToolMode::PitchDraw;
                     self.status_msg = "Tool: Pitch Draw (L-draw / R-erase)".into();
                 }
-                if flat_choice_btn(&mut cols[1], tr(l, "Auto", "自动", "自動"), false, ACCENT) {
+                if flat_choice_btn(&mut cols[1], tr(l, "Auto", "自动", "自動"), false, theme_accent()) {
                     self.run_auto_pitch(self.auto_pitch_style);
                 }
             });
@@ -3112,31 +3358,31 @@ impl StudioApp {
                 ui.label(
                     RichText::new(format!("{} notes", sel_ids.len()))
                         .size(11.5)
-                        .color(ACCENT),
+                        .color(theme_accent()),
                 );
             } else if let Some(note) = self.project.active_track_mut().notes.iter_mut().find(|n| n.id == target_id) {
                 section_hdr(ui, tr(l, "NOTE", "音符", "ノート"));
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("#{}", note.id)).monospace().size(11.0).color(TEXT_SECONDARY));
-                    ui.label(RichText::new(midi_to_name(note.tone)).monospace().size(11.5).color(ACCENT));
+                    ui.label(RichText::new(format!("#{}", note.id)).monospace().size(11.0).color(theme_text_secondary()));
+                    ui.label(RichText::new(midi_to_name(note.tone)).monospace().size(11.5).color(theme_accent()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add(egui::DragValue::new(&mut note.dur_tick).range(30..=19200).speed(10.0));
-                        ui.label(RichText::new(tr(l, "Dur", "时长", "長")).size(10.5).color(TEXT_MUTED));
+                        ui.label(RichText::new(tr(l, "Dur", "时长", "長")).size(10.5).color(theme_text_muted()));
                         if ui.add(egui::DragValue::new(&mut note.tone).range(36..=84)).changed() {
                             preview_midi = Some(note.tone);
                         }
-                        ui.label(RichText::new(tr(l, "Key", "音高", "音")).size(10.5).color(TEXT_MUTED));
+                        ui.label(RichText::new(tr(l, "Key", "音高", "音")).size(10.5).color(theme_text_muted()));
                     });
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr(l, "Lyric", "歌词", "歌詞")).size(11.0).color(TEXT_MUTED));
+                    ui.label(RichText::new(tr(l, "Lyric", "歌词", "歌詞")).size(11.0).color(theme_text_muted()));
                     if ui.text_edit_singleline(&mut note.lyric).changed() {
                         note.phoneme.clear();
                         need_undo = true;
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr(l, "Phoneme", "音素", "音素")).size(11.0).color(TEXT_MUTED));
+                    ui.label(RichText::new(tr(l, "Phoneme", "音素", "音素")).size(11.0).color(theme_text_muted()));
                     if ui.text_edit_singleline(&mut note.phoneme).changed() {
                         need_undo = true;
                     }
@@ -3146,7 +3392,7 @@ impl StudioApp {
                     ui.label(RichText::new(format!("Alias: {}", rn.alias)).size(10.5).color(col));
                     if let Some(oto) = &rn.oto {
                         let fname = oto.wav_path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                        ui.label(RichText::new(fname).size(10.0).color(TEXT_SECONDARY));
+                        ui.label(RichText::new(fname).size(10.0).color(theme_text_secondary()));
                         ui.label(
                             RichText::new(format!(
                                 "off {:.0}  con {:.0}  cut {:.0}  pre {:.0}  ovr {:.0}",
@@ -3154,7 +3400,7 @@ impl StudioApp {
                             ))
                             .monospace()
                             .size(9.5)
-                            .color(TEXT_MUTED),
+                            .color(theme_text_muted()),
                         );
                     }
                 }
@@ -3220,13 +3466,13 @@ impl StudioApp {
                 c_vfo = inline_slider_row(ui, tr(l, "Out", "淡出", "出"), &mut vfo_v, 0.0..=50.0, s_fo, 15.0);
             }
             ui.columns(3, |cols| {
-                if flat_choice_btn(&mut cols[0], tr(l, "Flat", "平直", "平"), false, ACCENT) {
+                if flat_choice_btn(&mut cols[0], tr(l, "Flat", "平直", "平"), false, theme_accent()) {
                     pitch_preset = Some("flat");
                 }
-                if flat_choice_btn(&mut cols[1], tr(l, "Up", "上滑", "上"), false, ACCENT) {
+                if flat_choice_btn(&mut cols[1], tr(l, "Up", "上滑", "上"), false, theme_accent()) {
                     pitch_preset = Some("up");
                 }
-                if flat_choice_btn(&mut cols[2], tr(l, "Down", "下滑", "下"), false, ACCENT) {
+                if flat_choice_btn(&mut cols[2], tr(l, "Down", "下滑", "下"), false, theme_accent()) {
                     pitch_preset = Some("down");
                 }
             });
@@ -3244,7 +3490,7 @@ impl StudioApp {
                     self.piano.tool = ToolMode::PitchDraw;
                     self.status_msg = "Tool: Pitch Draw (L-draw / R-erase)".into();
                 }
-                if flat_choice_btn(&mut cols[1], tr(l, "Auto", "自动", "自動"), false, ACCENT) {
+                if flat_choice_btn(&mut cols[1], tr(l, "Auto", "自动", "自動"), false, theme_accent()) {
                     self.run_auto_pitch(self.auto_pitch_style);
                 }
             });
@@ -3418,21 +3664,21 @@ impl StudioApp {
         let l = self.lang;
         section_hdr(ui, tr(l, "ENGINE", "引擎", "エンジン"));
         if let Some(eng) = &self.engine {
-            ui.label(RichText::new(format!("Backend: {}", eng.provider_name)).size(11.0).color(TEXT_PRIMARY));
+            ui.label(RichText::new(format!("Backend: {}", eng.provider_name)).size(11.0).color(theme_text_primary()));
             ui.label(
                 RichText::new(format!("HN-SEP: {}", if eng.hnsep_loaded { "OK" } else { "Missing" }))
                     .size(11.0)
                     .color(if eng.hnsep_loaded { ACCENT_SAGE } else { ACCENT_AMBER }),
             );
-            ui.label(RichText::new(format!("{}", eng.config_path().display())).size(9.5).color(TEXT_MUTED));
+            ui.label(RichText::new(format!("{}", eng.config_path().display())).size(9.5).color(theme_text_muted()));
         } else if let Some(err) = &self.engine_error {
             ui.colored_label(ACCENT_RED, format!("Error: {err}"));
         } else {
-            ui.label(RichText::new("Initializing ONNX / DirectML...").size(11.0).color(TEXT_SECONDARY));
+            ui.label(RichText::new("Initializing ONNX / DirectML...").size(11.0).color(theme_text_secondary()));
         }
         section_hdr(ui, "ACOUSTIC MODEL");
         let model_label = self.acoustic_model_dir.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "No model selected".into());
-        ui.label(RichText::new(format!("Model: {model_label}")).size(10.0).color(TEXT_SECONDARY));
+        ui.label(RichText::new(format!("Model: {model_label}")).size(10.0).color(theme_text_secondary()));
         let mut model_changed = false;
         egui::ComboBox::from_id_salt("acoustic_model_choice")
             .selected_text(self.acoustic_model_dir.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Select detected model".into()))
@@ -3452,12 +3698,12 @@ impl StudioApp {
             if let Some(p) = rfd::FileDialog::new().pick_folder() { self.acoustic_model_dir = Some(p); self.save_ui_prefs(); }
         }
         let vocoder_label = self.vocoder_path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "No vocoder selected".into());
-        ui.label(RichText::new(format!("Vocoder: {vocoder_label}")).size(10.0).color(TEXT_SECONDARY));
+        ui.label(RichText::new(format!("Vocoder: {vocoder_label}")).size(10.0).color(theme_text_secondary()));
         if ui.small_button("Choose vocoder ONNX...").clicked() {
             if let Some(p) = rfd::FileDialog::new().add_filter("ONNX model", &["onnx"]).pick_file() { self.vocoder_path = Some(p); self.save_ui_prefs(); }
         }
         let phonemer_label = self.phonemer_path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "None (use existing phonemes)".into());
-        ui.label(RichText::new(format!("Phonemer: {phonemer_label}")).size(10.0).color(TEXT_SECONDARY));
+        ui.label(RichText::new(format!("Phonemer: {phonemer_label}")).size(10.0).color(theme_text_secondary()));
         let phonemer_options = discover_phonemers();
         let mut phonemer_changed = false;
         egui::ComboBox::from_id_salt("phonemer_choice")
@@ -3505,7 +3751,7 @@ impl StudioApp {
             ui.label(RichText::new(label).size(10.0).color(ACCENT_AMBER));
         }
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{}: {}", tr(l, "RAM Cache", "内存缓存", "キャッシュ"), self.cache_size)).monospace().size(10.5).color(TEXT_SECONDARY));
+            ui.label(RichText::new(format!("{}: {}", tr(l, "RAM Cache", "内存缓存", "キャッシュ"), self.cache_size)).monospace().size(10.5).color(theme_text_secondary()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button(tr(l, "Clear", "清空", "消去")).clicked() {
                     if let Some(s) = &self.synth {
@@ -3527,7 +3773,7 @@ impl StudioApp {
         {
             self.toggle_http_bridge();
         }
-        ui.label(RichText::new(&self.bridge_msg).size(10.0).color(TEXT_MUTED));
+        ui.label(RichText::new(&self.bridge_msg).size(10.0).color(theme_text_muted()));
         if ui
             .add(egui::Button::new(RichText::new(tr(l, "Clean OU Cache", "清理 OU 缓存", "OUキャッシュ消去")).size(11.0)).corner_radius(CornerRadius::same(2)))
             .clicked()
@@ -3546,7 +3792,7 @@ impl StudioApp {
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| tr(l, "None", "无（跟随声库）", "なし（音源自動）").into());
-        ui.label(RichText::new(cur_name).size(10.0).color(TEXT_MUTED));
+        ui.label(RichText::new(cur_name).size(10.0).color(theme_text_muted()));
         ui.horizontal(|ui| {
             if ui.small_button(tr(l, "Choose...", "选择图片...", "選択...")).clicked() {
                 self.pick_custom_portrait();
@@ -3588,7 +3834,7 @@ impl StudioApp {
 
         section_hdr(ui, tr(l, "LOG", "日志", "ログ"));
         ui.horizontal(|ui| {
-            ui.label(RichText::new(tr(l, "Recent", "最近", "履歴")).size(10.0).color(TEXT_MUTED));
+            ui.label(RichText::new(tr(l, "Recent", "最近", "履歴")).size(10.0).color(theme_text_muted()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button(tr(l, "Clear", "清空", "消去")).clicked() {
                     engine_log::clear_logs();
@@ -3607,7 +3853,7 @@ impl StudioApp {
                     } else if line.contains("WARN") {
                         ACCENT_AMBER
                     } else {
-                        TEXT_SECONDARY
+                        theme_text_secondary()
                     };
                     ui.colored_label(col, RichText::new(line).monospace().size(9.5));
                 }
@@ -3619,9 +3865,9 @@ impl StudioApp {
             .exact_height(22.0)
             .frame(
                 egui::Frame::new()
-                    .fill(BG_PANEL)
+                    .fill(theme_bg_panel())
                     .inner_margin(Margin::symmetric(10, 2))
-                    .stroke(Stroke::new(1.0_f32, BORDER)),
+                    .stroke(Stroke::new(1.0_f32, theme_border())),
             )
             .show(ctx, |ui| {
                 // Subtle 2px chunk status bar along top edge when chunks exist
@@ -3658,14 +3904,14 @@ impl StudioApp {
                                 .text(format!("{}/{}", self.render_done, self.render_total)),
                         );
                     }
-                    ui.label(RichText::new(&self.status_msg).monospace().size(10.0).color(TEXT_SECONDARY));
+                    ui.label(RichText::new(&self.status_msg).monospace().size(10.0).color(theme_text_secondary()));
                     if !self.last_render_stats.is_empty() {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 RichText::new(&self.last_render_stats)
                                     .monospace()
                                     .size(10.0)
-                                    .color(TEXT_MUTED),
+                                    .color(theme_text_muted()),
                             );
                         });
                     }
@@ -3775,7 +4021,7 @@ impl eframe::App for StudioApp {
         };
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG_ROOT))
+            .frame(egui::Frame::new().fill(theme_bg_root()))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 let total_h = ui.available_height();
@@ -3849,8 +4095,8 @@ impl eframe::App for StudioApp {
                     }
 
                     let (sr, sresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), arr_split_h), Sense::drag());
-                    let sc = if sresp.hovered() || sresp.dragged() { ACCENT } else { BORDER };
-                    ui.painter().rect_filled(sr, 0.0, BG_PANEL);
+                    let sc = if sresp.hovered() || sresp.dragged() { theme_accent() } else { theme_border() };
+                    ui.painter().rect_filled(sr, 0.0, theme_bg_panel());
                     ui.painter().line_segment(
                         [Pos2::new(sr.left(), sr.center().y), Pos2::new(sr.right(), sr.center().y)],
                         Stroke::new(if sresp.hovered() || sresp.dragged() { 2.0_f32 } else { 1.0_f32 }, sc),
@@ -3867,9 +4113,9 @@ impl eframe::App for StudioApp {
                 // 2. Full-width Piano Roll Toolbar (36px, flat matte, enlarged icon tools + zoom slider)
                 let l = self.lang;
                 let tb_frame = egui::Frame::new()
-                    .fill(BG_SUBBAR)
+                    .fill(theme_bg_subbar())
                     .inner_margin(Margin::symmetric(8, 3))
-                    .stroke(Stroke::new(1.0_f32, BORDER));
+                    .stroke(Stroke::new(1.0_f32, theme_border()));
                 ui.allocate_ui(Vec2::new(ui.available_width(), toolbar_h), |ui| {
                     tb_frame.show(ui, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
@@ -3972,7 +4218,7 @@ impl eframe::App for StudioApp {
                             }
                             ui.separator();
 
-                            ui.menu_button(RichText::new(tr(l, "Auto ▾", "自动 ▾", "自動 ▾")).size(11.0).color(ACCENT), |ui| {
+                            ui.menu_button(RichText::new(tr(l, "Auto ▾", "自动 ▾", "自動 ▾")).size(11.0).color(theme_accent()), |ui| {
                                 for st in [
                                     AutoPitchStyle::Pop,
                                     AutoPitchStyle::Expressive,
@@ -4034,14 +4280,14 @@ impl eframe::App for StudioApp {
                                     self.piano.px_per_beat = 118.0;
                                 }
                                 ui.spacing_mut().slider_width = old_w;
-                                ui.label(RichText::new(zoom_pct).monospace().size(10.0).color(TEXT_MUTED));
+                                ui.label(RichText::new(zoom_pct).monospace().size(10.0).color(theme_text_muted()));
                                 ui.separator();
                                 let active_t = self.project.active_track();
                                 let vb_name = if active_t.singer_name.is_empty() { "No VB" } else { active_t.singer_name.as_str() };
                                 ui.label(
                                     RichText::new(format!("{} · {} ({})", active_t.name, vb_name, active_t.notes.iter().filter(|n| !is_sil_note(n)).count()))
                                         .size(10.5)
-                                        .color(TEXT_SECONDARY),
+                                        .color(theme_text_secondary()),
                                 );
                                 let (dr, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
                                 ui.painter().circle_filled(dr.center(), 3.2, active_track_color);
@@ -4105,8 +4351,8 @@ impl eframe::App for StudioApp {
                 if self.show_param_lane {
                     let (split_rect, split_resp) =
                         ui.allocate_exact_size(Vec2::new(ui.available_width(), lane_split_h), Sense::drag());
-                    let sp_col = if split_resp.hovered() || split_resp.dragged() { ACCENT } else { BORDER };
-                    ui.painter().rect_filled(split_rect, 0.0, BG_PANEL);
+                    let sp_col = if split_resp.hovered() || split_resp.dragged() { theme_accent() } else { theme_border() };
+                    ui.painter().rect_filled(split_rect, 0.0, theme_bg_panel());
                     ui.painter().line_segment(
                         [Pos2::new(split_rect.left(), split_rect.center().y), Pos2::new(split_rect.right(), split_rect.center().y)],
                         Stroke::new(if split_resp.hovered() || split_resp.dragged() { 2.0_f32 } else { 1.0_f32 }, sp_col),
@@ -4152,7 +4398,7 @@ impl eframe::App for StudioApp {
             lp.rect_stroke(
                 screen.shrink(14.0),
                 CornerRadius::same(8),
-                Stroke::new(2.0_f32, ACCENT),
+                Stroke::new(2.0_f32, theme_accent()),
                 StrokeKind::Inside,
             );
             let hint = tr(
@@ -4162,9 +4408,9 @@ impl eframe::App for StudioApp {
                 "ドロップして読込 (.e2s / .mue2s / .mid / 伴奏音声)",
             );
             let pill = Rect::from_center_size(screen.center(), Vec2::new(430.0, 44.0));
-            lp.rect_filled(pill, CornerRadius::same(6), BG_PANEL);
-            lp.rect_stroke(pill, CornerRadius::same(6), Stroke::new(1.2_f32, ACCENT), StrokeKind::Inside);
-            lp.text(pill.center(), Align2::CENTER_CENTER, hint, FontId::proportional(13.0), TEXT_PRIMARY);
+            lp.rect_filled(pill, CornerRadius::same(6), theme_bg_panel());
+            lp.rect_stroke(pill, CornerRadius::same(6), Stroke::new(1.2_f32, theme_accent()), StrokeKind::Inside);
+            lp.text(pill.center(), Align2::CENTER_CENTER, hint, FontId::proportional(13.0), theme_text_primary());
         }
         self.push_live_mix_params();
         self.show_exit_prompt(ctx);
@@ -4267,7 +4513,8 @@ fn install_cjk_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn apply_studio_theme(ctx: &egui::Context) {
+fn apply_studio_theme(ctx: &egui::Context, light: bool, accent: [u8; 3]) {
+    set_theme_palette(light, accent);
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(6.0, 4.0);
     style.spacing.button_padding = Vec2::new(7.0, 3.0);
@@ -4280,46 +4527,46 @@ fn apply_studio_theme(ctx: &egui::Context) {
     style.text_styles.insert(TextStyle::Small, FontId::proportional(10.0));
     style.text_styles.insert(TextStyle::Heading, FontId::proportional(13.0));
 
-    let mut v = egui::Visuals::dark();
-    v.window_fill = BG_PANEL;
-    v.panel_fill = BG_PANEL;
-    v.faint_bg_color = BG_SUBBAR;
-    v.extreme_bg_color = BG_ROOT;
+    let mut v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
+    v.window_fill = theme_bg_panel();
+    v.panel_fill = theme_bg_panel();
+    v.faint_bg_color = theme_bg_subbar();
+    v.extreme_bg_color = theme_bg_root();
     v.window_corner_radius = CornerRadius::same(2);
-    v.window_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
+    v.window_stroke = Stroke::new(1.0_f32, theme_border_strong());
     v.menu_corner_radius = CornerRadius::same(2);
 
-    v.widgets.noninteractive.bg_fill = BG_PANEL;
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    v.widgets.noninteractive.bg_fill = theme_bg_panel();
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, theme_text_primary());
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, theme_border());
     v.widgets.noninteractive.corner_radius = CornerRadius::same(2);
 
-    v.widgets.inactive.bg_fill = BG_CTRL;
-    v.widgets.inactive.weak_bg_fill = BG_CTRL;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    v.widgets.inactive.bg_fill = theme_bg_ctrl();
+    v.widgets.inactive.weak_bg_fill = theme_bg_ctrl();
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, theme_border());
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, theme_text_primary());
     v.widgets.inactive.corner_radius = CornerRadius::same(2);
 
-    v.widgets.hovered.bg_fill = BG_CTRL_HOVER;
-    v.widgets.hovered.weak_bg_fill = BG_CTRL_HOVER;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.widgets.hovered.bg_fill = theme_bg_ctrl_hover();
+    v.widgets.hovered.weak_bg_fill = theme_bg_ctrl_hover();
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, theme_border_strong());
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, theme_text_primary());
     v.widgets.hovered.corner_radius = CornerRadius::same(2);
 
-    v.widgets.active.bg_fill = ACCENT_ACTIVE_BG;
-    v.widgets.active.weak_bg_fill = ACCENT_ACTIVE_BG;
-    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
-    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    v.widgets.active.bg_fill = theme_accent_active_bg();
+    v.widgets.active.weak_bg_fill = theme_accent_active_bg();
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, theme_accent());
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, theme_text_primary());
     v.widgets.active.corner_radius = CornerRadius::same(2);
 
-    v.widgets.open.bg_fill = BG_CTRL_HOVER;
-    v.widgets.open.weak_bg_fill = BG_CTRL_HOVER;
-    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
-    v.widgets.open.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.widgets.open.bg_fill = theme_bg_ctrl_hover();
+    v.widgets.open.weak_bg_fill = theme_bg_ctrl_hover();
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, theme_border_strong());
+    v.widgets.open.fg_stroke = Stroke::new(1.0_f32, theme_text_primary());
     v.widgets.open.corner_radius = CornerRadius::same(2);
 
-    v.selection.bg_fill = ACCENT_ACTIVE_BG;
-    v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+    v.selection.bg_fill = theme_accent_active_bg();
+    v.selection.stroke = Stroke::new(1.0_f32, theme_accent());
     v.slider_trailing_fill = true;
     style.visuals = v;
     ctx.set_style(style);

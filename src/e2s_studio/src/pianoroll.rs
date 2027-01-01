@@ -7,6 +7,7 @@ use eframe::egui::{
 };
 
 use crate::i18n::{tr, Lang};
+use crate::theme::*;
 use crate::project::{is_sil_note, midi_to_name, ms_to_tick, tick_to_ms, Note, Project, Track, PITCH_GRID_TICKS};
 use crate::synth::{base_abs_pitch_cents_at_tick, eval_connected_base_pitch_cents};
 
@@ -597,8 +598,8 @@ impl PianoRollState {
         };
 
         // ── Matte Charcoal Canvas & Low-Contrast Hairline Grid ──
-        let bg_white_lane = Color32::from_rgb(28, 30, 34);
-        let bg_black_lane = Color32::from_rgb(23, 25, 29);
+        let bg_white_lane = theme_piano_white();
+        let bg_black_lane = theme_piano_black();
         // Translucent neutral hairlines blend cleanly over both dark lanes and character portraits.
         let grid_line = Color32::from_rgba_unmultiplied(180, 184, 194, 8);
         let octave_line = Color32::from_rgba_unmultiplied(180, 184, 194, 22);
@@ -1059,10 +1060,10 @@ impl PianoRollState {
 
         // ── Top Time Ruler ──
         let rp = painter.with_clip_rect(ruler_rect);
-        rp.rect_filled(ruler_rect, 0.0, Color32::from_rgb(34, 36, 40));
+        rp.rect_filled(ruler_rect, 0.0, theme_bg_panel());
         rp.line_segment(
             [Pos2::new(ruler_rect.left(), ruler_rect.bottom()), Pos2::new(ruler_rect.right(), ruler_rect.bottom())],
-            Stroke::new(1.0_f32, Color32::from_rgb(58, 61, 68)),
+            Stroke::new(1.0_f32, theme_border()),
         );
         for b in start_beat..=(start_beat + visible_beats) {
             let x = canvas_rect.left() + b as f32 * ppb - sx;
@@ -1083,7 +1084,7 @@ impl PianoRollState {
             } else {
                 rp.line_segment(
                     [Pos2::new(x, ruler_rect.bottom() - 7.0), Pos2::new(x, ruler_rect.bottom())],
-                    Stroke::new(1.0_f32, Color32::from_rgb(56, 59, 66)),
+                    Stroke::new(1.0_f32, theme_border()),
                 );
             }
             if active_sub_div > 1 {
@@ -1132,7 +1133,7 @@ impl PianoRollState {
 
         // ── Matte Studio Piano Keyboard ──
         let kp = painter.with_clip_rect(kb_rect);
-        kp.rect_filled(kb_rect, 0.0, Color32::from_rgb(30, 32, 36));
+        kp.rect_filled(kb_rect, 0.0, theme_bg_subbar());
         let active_m = self.active_key_midi.map(|(m, _)| m);
 
         for midi in MIN_MIDI..=MAX_MIDI {
@@ -1162,7 +1163,7 @@ impl PianoRollState {
                 let col = if is_pressed {
                     Color32::WHITE
                 } else {
-                    Color32::from_rgb(44, 48, 56)
+                    theme_bg_ctrl_hover()
                 };
                 kp.text(
                     Pos2::new(krect.right() - 5.0, krect.center().y),
@@ -1189,17 +1190,17 @@ impl PianoRollState {
             let bfill = if is_pressed {
                 Color32::from_rgb(76, 128, 140)
             } else {
-                Color32::from_rgb(36, 38, 44)
+                theme_bg_ctrl()
             };
             kp.rect_filled(brect, CornerRadius { nw: 0, sw: 0, ne: 2, se: 2 }, bfill);
         }
 
         painter.line_segment(
             [Pos2::new(kb_rect.right(), kb_rect.top()), Pos2::new(kb_rect.right(), kb_rect.bottom())],
-            Stroke::new(1.0_f32, Color32::from_rgb(58, 61, 68)),
+            Stroke::new(1.0_f32, theme_border()),
         );
-        painter.rect_filled(corner_rect, 0.0, Color32::from_rgb(34, 36, 40));
-        painter.rect_stroke(corner_rect, 0.0, Stroke::new(1.0_f32, Color32::from_rgb(58, 61, 68)), StrokeKind::Inside);
+        painter.rect_filled(corner_rect, 0.0, theme_bg_panel());
+        painter.rect_stroke(corner_rect, 0.0, Stroke::new(1.0_f32, theme_border()), StrokeKind::Inside);
 
         // ── Bottom Horizontal Timeline Scrollbar (with playhead & song extent markers) ──
         let max_note_tick = project
@@ -1222,11 +1223,11 @@ impl PianoRollState {
             Pos2::new(h_thumb_x, hscroll_rect.top() + 2.0),
             Pos2::new(h_thumb_x + h_thumb_w, hscroll_rect.bottom() - 2.0),
         );
-        painter.rect_filled(hscroll_corner, 0.0, Color32::from_rgb(30, 32, 36));
-        painter.rect_filled(hscroll_rect, 0.0, Color32::from_rgb(24, 26, 30));
+        painter.rect_filled(hscroll_corner, 0.0, theme_bg_subbar());
+        painter.rect_filled(hscroll_rect, 0.0, theme_bg_root());
         painter.line_segment(
             [hscroll_corner.left_top(), hscroll_rect.right_top()],
-            Stroke::new(1.0_f32, Color32::from_rgb(52, 55, 62)),
+            Stroke::new(1.0_f32, theme_border()),
         );
         // Song notes mini span bar inside scrollbar track
         if max_note_tick > 0 {
@@ -2029,7 +2030,7 @@ impl PianoRollState {
                 .order(egui::Order::Tooltip)
                 .show(ui.ctx(), |ui| {
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(34, 36, 40))
+                        .fill(theme_bg_panel())
                         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(76, 80, 89)))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(egui::Margin::same(5))

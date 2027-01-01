@@ -10,22 +10,12 @@ use eframe::egui::{
 };
 
 use crate::audio_track::DecodedAudio;
+use crate::theme::*;
 use crate::i18n::{tr, Lang};
 use crate::project::{is_sil_note, ms_to_tick, tick_to_ms, track_accent_color, Project, TRACK_PALETTE};
 
-const BG_HEADER: Color32 = Color32::from_rgb(35, 37, 42);
-const BG_HEADER_ACTIVE: Color32 = Color32::from_rgb(44, 47, 54);
-const BG_LANE: Color32 = Color32::from_rgb(24, 25, 28);
-const BG_LANE_ACTIVE: Color32 = Color32::from_rgb(29, 31, 35);
-const BG_RULER: Color32 = Color32::from_rgb(34, 36, 40);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(58, 61, 68);
-const ACCENT_STEEL: Color32 = Color32::from_rgb(86, 144, 156);
 const ACCENT_AMBER: Color32 = Color32::from_rgb(206, 146, 72);
 const ACCENT_SAGE: Color32 = Color32::from_rgb(96, 154, 122);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(220, 224, 230);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(151, 156, 166);
-const TEXT_MUTED: Color32 = Color32::from_rgb(106, 111, 120);
-
 pub const HEADER_COL_W: f32 = 286.0;
 pub const TOP_RULER_H: f32 = 22.0;
 pub const ROW_H: f32 = 56.0;
@@ -221,7 +211,7 @@ fn rotary_knob(
     let ptr_out = Pos2::new(c.x + cur_ang.cos() * (dial_r - 0.6), c.y + cur_ang.sin() * (dial_r - 0.6));
     p.line_segment(
         [ptr_in, ptr_out],
-        Stroke::new(1.7_f32, if hot { TEXT_PRIMARY } else { Color32::from_rgb(206, 210, 218) }),
+        Stroke::new(1.7_f32, if hot { theme_text_primary() } else { Color32::from_rgb(206, 210, 218) }),
     );
 
     // Floating micro value pill while hovering or adjusting via wheel/drag
@@ -233,7 +223,7 @@ fn rotary_knob(
         let pill_r = Rect::from_center_size(Pos2::new(c.x, rect.top() - 12.0), Vec2::new(46.0, 16.0));
         lp.rect_filled(pill_r, CornerRadius::same(3), Color32::from_rgb(24, 26, 30));
         lp.rect_stroke(pill_r, CornerRadius::same(3), Stroke::new(1.0_f32, active_col), StrokeKind::Inside);
-        lp.text(pill_r.center(), Align2::CENTER_CENTER, &readout, FontId::monospace(9.5), TEXT_PRIMARY);
+        lp.text(pill_r.center(), Align2::CENTER_CENTER, &readout, FontId::monospace(9.5), theme_text_primary());
     }
 
     resp.on_hover_text(format!("{readout} · {tip}"))
@@ -270,7 +260,7 @@ fn ms_pill_btn(
     } else {
         Color32::from_rgb(66, 70, 78)
     };
-    let fg = if active { Color32::from_rgb(20, 22, 25) } else { TEXT_SECONDARY };
+    let fg = if active { Color32::from_rgb(20, 22, 25) } else { theme_text_secondary() };
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(2), bg);
     p.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0_f32, border), StrokeKind::Inside);
@@ -350,21 +340,21 @@ impl ArrangementState {
         let right_top = Rect::from_min_max(Pos2::new(left_top.right(), ruler_row_rect.top()), ruler_row_rect.max);
 
         let painter = ui.painter();
-        painter.rect_filled(left_top, 0.0, BG_RULER);
-        painter.rect_filled(right_top, 0.0, BG_RULER);
-        painter.line_segment([left_top.left_bottom(), right_top.right_bottom()], Stroke::new(1.0_f32, BORDER_SUBTLE));
-        painter.line_segment([left_top.right_top(), left_top.right_bottom()], Stroke::new(1.0_f32, BORDER_SUBTLE));
+        painter.rect_filled(left_top, 0.0, theme_bg_panel());
+        painter.rect_filled(right_top, 0.0, theme_bg_panel());
+        painter.line_segment([left_top.left_bottom(), right_top.right_bottom()], Stroke::new(1.0_f32, theme_border()));
+        painter.line_segment([left_top.right_top(), left_top.right_bottom()], Stroke::new(1.0_f32, theme_border()));
 
         // 左侧标题 + 新增音轨按钮
         {
             let mut add_rect_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_top.shrink2(Vec2::new(8.0, 1.0))));
             add_rect_ui.horizontal_centered(|ui| {
-                ui.label(RichText::new(tr(lang, "Tracks", "音轨", "トラック")).strong().size(11.0).color(TEXT_SECONDARY));
+                ui.label(RichText::new(tr(lang, "Tracks", "音轨", "トラック")).strong().size(11.0).color(theme_text_secondary()));
                 ui.add_space(4.0);
                 let total_t = project.tracks.len() + project.audio_tracks.len();
-                ui.label(RichText::new(format!("({total_t})")).monospace().size(10.0).color(TEXT_MUTED));
+                ui.label(RichText::new(format!("({total_t})")).monospace().size(10.0).color(theme_text_muted()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("+").size(12.0).color(TEXT_PRIMARY)).min_size(Vec2::new(20.0, 16.0)))
+                    if ui.add(egui::Button::new(RichText::new("+").size(12.0).color(theme_text_primary())).min_size(Vec2::new(20.0, 16.0)))
                         .on_hover_text(tr(lang, "Add vocal track", "新增人声音轨", "ボーカルトラック追加"))
                         .clicked()
                     {
@@ -400,7 +390,7 @@ impl ArrangementState {
                     Pos2::new(vx1.min(right_top.right()).max(vx0.max(right_top.left()) + 3.0), right_top.top() + 2.0),
                 ),
                 0.0,
-                Color32::from_rgba_unmultiplied(ACCENT_STEEL.r(), ACCENT_STEEL.g(), ACCENT_STEEL.b(), 175),
+                Color32::from_rgba_unmultiplied(theme_accent().r(), theme_accent().g(), theme_accent().b(), 175),
             );
         }
         for b in start_bar..=(start_bar + visible_bars) {
@@ -416,7 +406,7 @@ impl ArrangementState {
                     Align2::LEFT_CENTER,
                     format!("{}", b + 1),
                     FontId::monospace(10.0),
-                    TEXT_MUTED,
+                    theme_text_muted(),
                 );
             }
         }
@@ -470,7 +460,7 @@ impl ArrangementState {
                 Pos2::new(ph_rx + 4.0, right_top.bottom() - 8.0),
                 Pos2::new(ph_rx, right_top.bottom()),
             ];
-            rp.add(egui::Shape::convex_polygon(head, ACCENT_STEEL, Stroke::NONE));
+            rp.add(egui::Shape::convex_polygon(head, theme_accent(), Stroke::NONE));
         }
 
         let ruler_resp = ui
@@ -542,11 +532,11 @@ impl ArrangementState {
                     let lane_rect = Rect::from_min_max(Pos2::new(hdr_rect.right(), row_rect.top()), row_rect.max);
 
                     let p = ui.painter();
-                    p.rect_filled(hdr_rect, 0.0, if is_active { BG_HEADER_ACTIVE } else { BG_HEADER });
-                    p.rect_filled(lane_rect, 0.0, if is_active { BG_LANE_ACTIVE } else { BG_LANE });
+                    p.rect_filled(hdr_rect, 0.0, if is_active { theme_bg_panel() } else { theme_bg_subbar() });
+                    p.rect_filled(lane_rect, 0.0, if is_active { theme_bg_subbar() } else { theme_bg_root() });
                     // 底部与竖向分隔线
-                    p.line_segment([row_rect.left_bottom(), row_rect.right_bottom()], Stroke::new(1.0_f32, BORDER_SUBTLE));
-                    p.line_segment([hdr_rect.right_top(), hdr_rect.right_bottom()], Stroke::new(1.0_f32, BORDER_SUBTLE));
+                    p.line_segment([row_rect.left_bottom(), row_rect.right_bottom()], Stroke::new(1.0_f32, theme_border()));
+                    p.line_segment([hdr_rect.right_top(), hdr_rect.right_bottom()], Stroke::new(1.0_f32, theme_border()));
                     // 左侧 4px 音轨色条
                     p.rect_filled(
                         Rect::from_min_max(Pos2::new(hdr_rect.left(), hdr_rect.top() + 1.0), Pos2::new(hdr_rect.left() + 4.0, hdr_rect.bottom() - 1.0)),
@@ -686,7 +676,7 @@ impl ArrangementState {
                                 Align2::LEFT_CENTER,
                                 tr(lang, "Empty", "空", "空"),
                                 FontId::proportional(10.0),
-                                TEXT_MUTED,
+                                theme_text_muted(),
                             );
                         }
                     }
@@ -694,7 +684,7 @@ impl ArrangementState {
                     if ph_rx >= lane_rect.left() && ph_rx <= lane_rect.right() {
                         lp.line_segment(
                             [Pos2::new(ph_rx, lane_rect.top()), Pos2::new(ph_rx, lane_rect.bottom())],
-                            Stroke::new(1.3_f32, ACCENT_STEEL),
+                            Stroke::new(1.3_f32, theme_accent()),
                         );
                     }
 
@@ -936,7 +926,7 @@ impl ArrangementState {
                                 .frame(false)
                                 .desired_width(name_w)
                                 .font(FontId::proportional(12.0))
-                                .text_color(if is_active { TEXT_PRIMARY } else { TEXT_SECONDARY });
+                                .text_color(if is_active { theme_text_primary() } else { theme_text_secondary() });
                             if ui.add(te).clicked() && project.active_track != i {
                                 project.active_track = i;
                                 out.changed_active_track = true;
@@ -944,14 +934,14 @@ impl ArrangementState {
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if track_count > 1 {
-                                    if ui.add(egui::Button::new(RichText::new("×").size(12.0).color(TEXT_MUTED)).frame(false))
+                                    if ui.add(egui::Button::new(RichText::new("×").size(12.0).color(theme_text_muted())).frame(false))
                                         .on_hover_text("删除音轨")
                                         .clicked()
                                     {
                                         remove_idx = Some(i);
                                     }
                                 }
-                                if ms_pill_btn(ui, "S", trk.solo, ACCENT_STEEL, Color32::from_rgb(130, 178, 190))
+                                if ms_pill_btn(ui, "S", trk.solo, theme_accent(), Color32::from_rgb(130, 178, 190))
                                     .on_hover_text("Solo")
                                     .clicked()
                                 {
@@ -963,7 +953,7 @@ impl ArrangementState {
                                 {
                                     trk.mute = !trk.mute;
                                 }
-                                ui.label(RichText::new(format!("{}", trk.notes.iter().filter(|n| !is_sil_note(n)).count())).monospace().size(10.0).color(TEXT_MUTED));
+                                ui.label(RichText::new(format!("{}", trk.notes.iter().filter(|n| !is_sil_note(n)).count())).monospace().size(10.0).color(theme_text_muted()));
                             });
                         });
 
@@ -997,7 +987,7 @@ impl ArrangementState {
                                     pan_txt,
                                     tr(lang, "Pan (dbl-click C)", "声像（双击归中）", "パン（複クリックでC）"),
                                 );
-                                ui.label(RichText::new("P").monospace().size(9.0).color(TEXT_MUTED));
+                                ui.label(RichText::new("P").monospace().size(9.0).color(theme_text_muted()));
                                 ui.add_space(2.0);
                                 // Volume dB knob (double-click 0.0 dB)
                                 let vol_txt = format!("{:+.1}dB", trk.volume_db);
@@ -1012,7 +1002,7 @@ impl ArrangementState {
                                     vol_txt,
                                     tr(lang, "Vol (dbl-click 0dB)", "音量（双击归零）", "音量（複クリックで0dB）"),
                                 );
-                                ui.label(RichText::new("V").monospace().size(9.0).color(TEXT_MUTED));
+                                ui.label(RichText::new("V").monospace().size(9.0).color(theme_text_muted()));
                             });
                         });
                     });
@@ -1030,10 +1020,10 @@ impl ArrangementState {
                     let lane_rect = Rect::from_min_max(Pos2::new(hdr_rect.right(), row_rect.top()), row_rect.max);
 
                     let p = ui.painter();
-                    p.rect_filled(hdr_rect, 0.0, BG_HEADER);
-                    p.rect_filled(lane_rect, 0.0, BG_LANE);
-                    p.line_segment([row_rect.left_bottom(), row_rect.right_bottom()], Stroke::new(1.0_f32, BORDER_SUBTLE));
-                    p.line_segment([hdr_rect.right_top(), hdr_rect.right_bottom()], Stroke::new(1.0_f32, BORDER_SUBTLE));
+                    p.rect_filled(hdr_rect, 0.0, theme_bg_subbar());
+                    p.rect_filled(lane_rect, 0.0, theme_bg_root());
+                    p.line_segment([row_rect.left_bottom(), row_rect.right_bottom()], Stroke::new(1.0_f32, theme_border()));
+                    p.line_segment([hdr_rect.right_top(), hdr_rect.right_bottom()], Stroke::new(1.0_f32, theme_border()));
                     p.rect_filled(
                         Rect::from_min_max(Pos2::new(hdr_rect.left(), hdr_rect.top() + 1.0), Pos2::new(hdr_rect.left() + 4.0, hdr_rect.bottom() - 1.0)),
                         0.0,
@@ -1130,7 +1120,7 @@ impl ArrangementState {
                             Align2::LEFT_CENTER,
                             tr(lang, "Loading audio...", "正在解码伴奏...", "伴奏読込中..."),
                             FontId::proportional(10.0),
-                            TEXT_MUTED,
+                            theme_text_muted(),
                         );
                     }
                     if drag_delta_ms.abs() > 0.01 {
@@ -1140,7 +1130,7 @@ impl ArrangementState {
                     if ph_rx >= lane_rect.left() && ph_rx <= lane_rect.right() {
                         lp.line_segment(
                             [Pos2::new(ph_rx, lane_rect.top()), Pos2::new(ph_rx, lane_rect.bottom())],
-                            Stroke::new(1.3_f32, ACCENT_STEEL),
+                            Stroke::new(1.3_f32, theme_accent()),
                         );
                     }
 
@@ -1157,7 +1147,7 @@ impl ArrangementState {
                         ui.horizontal(|ui| {
                             let (badge_r, _) = ui.allocate_exact_size(Vec2::new(28.0, 14.0), Sense::hover());
                             ui.painter().rect_filled(badge_r, CornerRadius::same(2), Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 65));
-                            ui.painter().text(badge_r.center(), Align2::CENTER_CENTER, "BGM", FontId::monospace(8.5), TEXT_PRIMARY);
+                            ui.painter().text(badge_r.center(), Align2::CENTER_CENTER, "BGM", FontId::monospace(8.5), theme_text_primary());
 
                             let name_w = (ui.available_width() - 70.0).max(58.0);
                             ui.add(
@@ -1165,16 +1155,16 @@ impl ArrangementState {
                                     .frame(false)
                                     .desired_width(name_w)
                                     .font(FontId::proportional(11.5))
-                                    .text_color(TEXT_PRIMARY),
+                                    .text_color(theme_text_primary()),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.add(egui::Button::new(RichText::new("×").size(12.0).color(TEXT_MUTED)).frame(false))
+                                if ui.add(egui::Button::new(RichText::new("×").size(12.0).color(theme_text_muted())).frame(false))
                                     .on_hover_text(tr(lang, "Remove audio track", "移除伴奏轨", "伴奏削除"))
                                     .clicked()
                                 {
                                     remove_audio_idx = Some(ai);
                                 }
-                                if ms_pill_btn(ui, "S", at.solo, ACCENT_STEEL, Color32::from_rgb(130, 178, 190))
+                                if ms_pill_btn(ui, "S", at.solo, theme_accent(), Color32::from_rgb(130, 178, 190))
                                     .on_hover_text("Solo")
                                     .clicked()
                                 {
@@ -1219,7 +1209,7 @@ impl ArrangementState {
                                     pan_txt,
                                     tr(lang, "Pan (dbl-click C)", "声像（双击归中）", "パン（複クリックでC）"),
                                 );
-                                ui.label(RichText::new("P").monospace().size(9.0).color(TEXT_MUTED));
+                                ui.label(RichText::new("P").monospace().size(9.0).color(theme_text_muted()));
                                 ui.add_space(2.0);
                                 let vol_txt = format!("{:+.1}dB", at.volume_db);
                                 rotary_knob(
@@ -1233,7 +1223,7 @@ impl ArrangementState {
                                     vol_txt,
                                     tr(lang, "Vol (dbl-click -3dB)", "音量（双击恢复-3dB）", "音量（複クリックで-3dB）"),
                                 );
-                                ui.label(RichText::new("V").monospace().size(9.0).color(TEXT_MUTED));
+                                ui.label(RichText::new("V").monospace().size(9.0).color(theme_text_muted()));
                             });
                         });
                     });
@@ -1293,7 +1283,7 @@ impl ArrangementState {
                             });
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("BPM").size(10.5).color(TEXT_SECONDARY));
+                                ui.label(RichText::new("BPM").size(10.5).color(theme_text_secondary()));
                                 let dv = ui.add(
                                     egui::DragValue::new(&mut edit.draft_bpm)
                                         .range(30.0..=300.0)

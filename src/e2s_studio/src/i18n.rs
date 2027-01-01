@@ -47,6 +47,9 @@ fn default_portrait_scale() -> f32 {
     0.96
 }
 
+fn default_theme() -> String { "dark".into() }
+fn default_accent_rgb() -> [u8; 3] { [86, 144, 156] }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UiPrefs {
     #[serde(default)]
@@ -65,6 +68,10 @@ pub struct UiPrefs {
     pub vocoder_path: Option<String>,
     #[serde(default)]
     pub phonemer_path: Option<String>,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default = "default_accent_rgb")]
+    pub accent_rgb: [u8; 3],
 }
 
 impl Default for UiPrefs {
@@ -78,6 +85,8 @@ impl Default for UiPrefs {
             acoustic_model_dir: None,
             vocoder_path: None,
             phonemer_path: None,
+            theme: default_theme(),
+            accent_rgb: default_accent_rgb(),
         }
     }
 }

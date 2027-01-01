@@ -8,5 +8,6 @@ pub mod phonemizer;
 pub mod pianoroll;
 pub mod project;
 pub mod synth;
+pub mod theme;
 pub mod tracks_panel;
 pub mod voicebank;

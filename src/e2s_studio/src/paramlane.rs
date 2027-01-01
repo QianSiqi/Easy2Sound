@@ -4,18 +4,12 @@ use eframe::egui::{
     Stroke, StrokeKind, Vec2,
 };
 
+use crate::theme::*;
 use crate::i18n::{tr, Lang};
 use crate::pianoroll::{PianoRollState, KEYBOARD_W};
 use crate::project::{is_sil_note, tick_to_ms, Note, Project, Track};
 use crate::synth::eval_connected_total_pitch_cents;
 
-const BG_BAR: Color32 = Color32::from_rgb(36, 38, 43);
-const BG_CANVAS: Color32 = Color32::from_rgb(24, 25, 28);
-const BG_AXIS: Color32 = Color32::from_rgb(32, 34, 38);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(58, 61, 68);
-const TEXT_MUTED: Color32 = Color32::from_rgb(108, 112, 122);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(154, 159, 168);
-const ACCENT_MINT: Color32 = Color32::from_rgb(92, 162, 174);
 const ACCENT_PITCH: Color32 = Color32::from_rgb(214, 152, 74);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -298,8 +292,8 @@ impl ParamLaneState {
 
         // 顶部 32px 参数选择与绘图工具条
         egui::Frame::new()
-            .fill(BG_BAR)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .fill(theme_bg_subbar())
+            .stroke(Stroke::new(1.0_f32, theme_border()))
             .inner_margin(Margin::symmetric(8, 3))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
@@ -437,10 +431,10 @@ impl ParamLaneState {
 
         let painter = ui.painter();
         let ap = painter.with_clip_rect(axis_rect);
-        ap.rect_filled(axis_rect, 0.0, BG_AXIS);
+        ap.rect_filled(axis_rect, 0.0, theme_bg_panel());
         ap.line_segment(
             [Pos2::new(axis_rect.right(), axis_rect.top()), Pos2::new(axis_rect.right(), axis_rect.bottom())],
-            Stroke::new(1.0_f32, BORDER_SUBTLE),
+            Stroke::new(1.0_f32, theme_border()),
         );
 
         let (lo, hi, def_val) = if self.active == ParamKind::Pitch {
@@ -483,13 +477,13 @@ impl ParamLaneState {
         for (i, &av) in axis_vals.iter().enumerate() {
             let y = val_to_y(av);
             let is_def = (av - def_val).abs() < 1e-2;
-            let col = if is_def { accent } else if i == 0 || i == 4 { TEXT_SECONDARY } else { TEXT_MUTED };
+            let col = if is_def { accent } else if i == 0 || i == 4 { theme_text_secondary() } else { theme_text_muted() };
             ap.text(Pos2::new(axis_rect.right() - 6.0, y), Align2::RIGHT_CENTER, fmt_axis(av), FontId::monospace(9.8), col);
         }
 
         // 画布背景与共享时间网格
         let cp = painter.with_clip_rect(canvas_rect);
-        cp.rect_filled(canvas_rect, 0.0, BG_CANVAS);
+        cp.rect_filled(canvas_rect, 0.0, theme_bg_root());
 
         for &av in &axis_vals {
             let y = val_to_y(av);
@@ -653,7 +647,7 @@ impl ParamLaneState {
         if ph_x >= canvas_rect.left() && ph_x <= canvas_rect.right() {
             cp.line_segment(
                 [Pos2::new(ph_x, canvas_rect.top()), Pos2::new(ph_x, canvas_rect.bottom())],
-                Stroke::new(1.8_f32, ACCENT_MINT),
+                Stroke::new(1.8_f32, theme_accent()),
             );
         }
 

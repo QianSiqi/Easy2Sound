@@ -11,6 +11,7 @@ mod phonemizer;
 mod pianoroll;
 mod project;
 mod synth;
+mod theme;
 mod tracks_panel;
 mod voicebank;
 
