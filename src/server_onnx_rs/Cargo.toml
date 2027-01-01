@@ -3,8 +3,16 @@ name = "server_onnx_rs"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "e2s_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "server_onnx_rs"
+path = "src/main.rs"
+
 [dependencies]
-ort = { version = "2.0.0-rc.13", default-features = false, features = ["load-dynamic", "ndarray", "api-23", "std", "directml"] }
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["load-dynamic", "ndarray", "api-23", "std", "directml"] }
 ndarray = "0.16"
 hound = "3.5"
 rustfft = "6.2"

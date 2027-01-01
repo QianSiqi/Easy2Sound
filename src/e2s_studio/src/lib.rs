@@ -1,0 +1,12 @@
+pub mod audio;
+pub mod audio_track;
+pub mod autopitch;
+pub mod i18n;
+pub mod midi;
+pub mod paramlane;
+pub mod phonemizer;
+pub mod pianoroll;
+pub mod project;
+pub mod synth;
+pub mod tracks_panel;
+pub mod voicebank;

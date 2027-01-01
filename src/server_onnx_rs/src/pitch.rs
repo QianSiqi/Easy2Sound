@@ -21,6 +21,9 @@ fn to_int12(a: u8, b: u8) -> Result<i32, String> {
 
 /// UTAU pitchbend 字符串（Base64 + RLE，'#' 分隔）→ 以分为单位的序列
 pub fn pitch_string_to_cents(x: &str) -> Result<Vec<i32>, String> {
+    if x.is_empty() {
+        return Ok(vec![0]);
+    }
     let pitch: Vec<&str> = x.split('#').collect();
     let mut res: Vec<i32> = Vec::new();
     let mut i = 0;
@@ -30,19 +33,24 @@ pub fn pitch_string_to_cents(x: &str) -> Result<Vec<i32>, String> {
             let stream = to_int12_stream(pitch_str)?;
             let last = *stream.last().unwrap_or(&0);
             res.extend(stream);
-            let rle_n: usize = rle.parse().map_err(|_| format!("bad rle: {rle}"))?;
+            let rle_n: usize = if rle.is_empty() {
+                0
+            } else {
+                rle.parse().map_err(|_| format!("bad rle: {rle}"))?
+            };
             res.extend(std::iter::repeat(last).take(rle_n));
         } else {
             res.extend(to_int12_stream(pitch[i])?);
         }
         i += 2;
     }
-    // 全部相同 → 全零（与 python 一致）
-    if res.iter().all(|&v| v == res[0]) {
-        res.fill(0);
-        return Ok(res);
+    if res.is_empty() {
+        return Ok(vec![0]);
     }
-    res.push(0); // 末尾补零
+    // 保留恒定非零音高偏移（原实现全相等就归零会破坏固定偏音），
+    // 且末尾延续最后一个控制点而非强行拉回 0，避免音符滑音衔接处跳音
+    let tail = *res.last().unwrap_or(&0);
+    res.push(tail);
     Ok(res)
 }
 

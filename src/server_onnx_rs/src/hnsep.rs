@@ -9,23 +9,45 @@ use std::sync::{Arc, Mutex};
 use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
 
-pub struct HnsepModel<'a> {
-    session: &'a Arc<Mutex<ort::session::Session>>,
+use crate::mel::reflect_idx;
+
+pub struct HnsepModel {
+    session: Arc<Mutex<ort::session::Session>>,
     n_fft: usize,
     hop_length: usize,
     sr: usize,
     seg_length: usize,
     window: Vec<f32>, // hann sym=False
+    cache: Mutex<Vec<(String, Vec<f32>)>>, // LRU 内存缓存，避免同一采样重复跑 HN-SEP
 }
 
-impl<'a> HnsepModel<'a> {
-    pub fn new(session: &'a Arc<Mutex<ort::session::Session>>, n_fft: usize, hop_length: usize, sr: usize) -> Self {
+impl HnsepModel {
+    pub fn new(session: Arc<Mutex<ort::session::Session>>, n_fft: usize, hop_length: usize, sr: usize) -> Self {
         let seg_length = 32 * hop_length;
         // torch/signal.windows.hann(sym=False)：周期窗
         let window: Vec<f32> = (0..n_fft)
             .map(|k| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * k as f32 / n_fft as f32).cos()))
             .collect();
-        HnsepModel { session, n_fft, hop_length, sr, seg_length, window }
+        HnsepModel { session, n_fft, hop_length, sr, seg_length, window, cache: Mutex::new(Vec::new()) }
+    }
+
+    pub fn predict_cached(&self, cache_key: &str, wave: &[f32]) -> Result<Vec<f32>, String> {
+        if let Ok(mut cache) = self.cache.lock() {
+            if let Some(pos) = cache.iter().position(|(k, _)| k == cache_key) {
+                let entry = cache.remove(pos);
+                let out = entry.1.clone();
+                cache.push(entry);
+                return Ok(out);
+            }
+        }
+        let out = self.predict_fromaudio(wave)?;
+        if let Ok(mut cache) = self.cache.lock() {
+            if cache.len() >= 12 {
+                cache.remove(0);
+            }
+            cache.push((cache_key.to_string(), out.clone()));
+        }
+        Ok(out)
     }
 
     /// torch 风格 STFT（center=True reflect pad n_fft/2，hann sym=False，rfft 无归一化）
@@ -34,16 +56,18 @@ impl<'a> HnsepModel<'a> {
         let n = self.n_fft;
         let hop = self.hop_length;
         let pad = n / 2;
+        if x.is_empty() {
+            return (vec![Complex::new(0f32, 0f32); n / 2 + 1], 1);
+        }
         let mut xp = Vec::with_capacity(x.len() + 2 * pad);
-        for i in (0..pad).rev() {
-            xp.push(x[i.min(x.len() - 1)]);
+        for i in (1..=pad).rev() {
+            xp.push(x[reflect_idx(-(i as isize), x.len())]);
         }
         xp.extend_from_slice(x);
-        for i in 0..pad {
-            let idx = x.len().saturating_sub(2).saturating_sub(i);
-            xp.push(x[idx]);
+        for i in 1..=pad {
+            xp.push(x[reflect_idx((x.len() - 1 + i) as isize, x.len())]);
         }
-        let n_frames = 1 + (xp.len() - n) / hop;
+        let n_frames = if xp.len() >= n { 1 + (xp.len() - n) / hop } else { 1 };
         let n_bins = n / 2 + 1;
         let mut spec = vec![Complex::new(0f32, 0f32); n_bins * n_frames];
         let mut planner = FftPlanner::<f32>::new();
@@ -52,7 +76,8 @@ impl<'a> HnsepModel<'a> {
         for f in 0..n_frames {
             let start = f * hop;
             for k in 0..n {
-                buf[k] = Complex::new(xp[start + k] * self.window[k], 0.0);
+                let s = xp.get(start + k).copied().unwrap_or(0.0);
+                buf[k] = Complex::new(s * self.window[k], 0.0);
             }
             fft.process(&mut buf);
             for k in 0..n_bins {
@@ -181,10 +206,10 @@ impl<'a> HnsepModel<'a> {
         for b in 0..n_bins {
             for f in 0..n_frames {
                 let c = spec[b * n_frames + f];
-                let amp = c.norm().max(1e-9).ln() + freq_filter[b];
-                let amp = amp.exp();
-                spec_filtered[b * n_frames + f] = Complex::new(amp * c.re / c.norm().max(1e-12),
-                                                               amp * c.im / c.norm().max(1e-12));
+                let norm = c.norm();
+                let amp = (norm.max(1e-9).ln() + freq_filter[b]).exp();
+                let inv = amp / norm.max(1e-12);
+                spec_filtered[b * n_frames + f] = Complex::new(c.re * inv, c.im * inv);
             }
         }
         let mut filtered = self.istft(&spec_filtered, n_frames);

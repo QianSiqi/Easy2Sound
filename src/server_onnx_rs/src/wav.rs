@@ -35,21 +35,52 @@ pub fn read_wav(path: &Path, sample_rate: usize) -> Result<Vec<f32>, String> {
     if fs == sample_rate {
         Ok(mono)
     } else {
-        Ok(resample_linear(&mono, fs, sample_rate))
+        Ok(resample_windowed_sinc(&mono, fs, sample_rate))
     }
 }
 
-// 线性插值重采样（resampy 是 sinc 重采样，这里简化；仅在非 44.1k 输入时触发）
-fn resample_linear(x: &[f32], fs_in: usize, fs_out: usize) -> Vec<f32> {
-    let n_out = (x.len() as f64 * fs_out as f64 / fs_in as f64) as usize;
+/// 16-tap Blackman 窗 sinc 重采样（带低通抗混叠，仅在非 44.1kHz 输入时触发）
+fn resample_windowed_sinc(x: &[f32], fs_in: usize, fs_out: usize) -> Vec<f32> {
+    if x.is_empty() || fs_in == 0 || fs_out == 0 {
+        return Vec::new();
+    }
+    let ratio = fs_out as f64 / fs_in as f64;
+    let cutoff = ratio.min(1.0); // 下采样时限制截止频率防止混叠
+    let half_taps = 16usize;
+    let radius = half_taps as f64 / cutoff;
+    let n_out = ((x.len() as f64 * ratio).round() as usize).max(1);
     let mut out = Vec::with_capacity(n_out);
+    let pi = std::f64::consts::PI;
+
     for i in 0..n_out {
-        let pos = i as f64 * fs_in as f64 / fs_out as f64;
-        let idx = pos.floor() as usize;
-        let frac = (pos - idx as f64) as f32;
-        let a = x[idx.min(x.len() - 1)];
-        let b = x[(idx + 1).min(x.len() - 1)];
-        out.push(a + (b - a) * frac);
+        let pos = i as f64 / ratio;
+        let center = pos.floor() as isize;
+        let span = radius.ceil() as isize;
+        let mut acc = 0.0f64;
+        let mut wsum = 0.0f64;
+        for k in (center - span)..=(center + span) {
+            if k < 0 || k >= x.len() as isize {
+                continue;
+            }
+            let d = pos - k as f64;
+            let u = d / radius;
+            if u.abs() >= 1.0 {
+                continue;
+            }
+            let arg = d * cutoff;
+            let sinc = if arg.abs() < 1e-8 {
+                1.0
+            } else {
+                (pi * arg).sin() / (pi * arg)
+            };
+            // Blackman 窗（u in [-1, 1] -> t in [0, 1]）
+            let t = 0.5 * (u + 1.0);
+            let win = 0.42 - 0.5 * (2.0 * pi * t).cos() + 0.08 * (4.0 * pi * t).cos();
+            let w = sinc * win;
+            acc += x[k as usize] as f64 * w;
+            wsum += w;
+        }
+        out.push(if wsum.abs() > 1e-12 { (acc / wsum) as f32 } else { 0.0 });
     }
     out
 }

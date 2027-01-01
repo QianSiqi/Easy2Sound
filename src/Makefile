@@ -38,7 +38,7 @@ DIR_RESAMPLER    = resampler_cilent
 DIR_SERVER_ONNX  = server_onnx_rs
 DIR_PYCACHE      = _pycache_
 
-.PHONY: all clean easy2sound arpabet ch-ddy ipa jp-ddy resampler server-onnx
+.PHONY: all clean easy2sound arpabet ch-ddy ipa jp-ddy resampler server-onnx studio
 
 all: easy2sound arpabet ch-ddy ipa jp-ddy resampler server-onnx
 
@@ -80,6 +80,9 @@ server-onnx:
 	cd $(DIR_SERVER_ONNX) && $(CARGO) build --release
 	$(COPY) $(DIR_SERVER_ONNX)/$(TARGET)/$(BIN_SERVER_ONNX) $(OUTDIR)/
 
+studio:
+	cd e2s_studio && $(CARGO) build --release
+
 clean:
 	cd $(DIR_E2S) && $(CARGO) clean
 	cd $(DIR_ARPABET) && $(CARGO) clean
@@ -88,6 +91,7 @@ clean:
 	cd $(DIR_JP_DDY) && $(CARGO) clean
 	cd $(DIR_RESAMPLER) && $(CARGO) clean
 	cd $(DIR_SERVER_ONNX) && $(CARGO) clean
+	cd e2s_studio && $(CARGO) clean
 	-$(RM) $(OUTDIR)/$(BIN_E2S)
 	-$(RM) $(OUTDIR)/$(BIN_READ_E2S)
 	-$(RM) $(OUTDIR)/$(BIN_READ_MUE2S)
