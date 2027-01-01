@@ -1,9 +1,7 @@
-// 工程数据模型、多轨与表情参数、.e2sproj JSON 读写与 OpenUtau .ustx 只读导入
+// Studio 编辑数据模型与 E2S / MUE2S 导入
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-use yaml_rust2::Yaml;
 
 pub const PITCH_GRID_TICKS: i64 = 5;
 
@@ -22,42 +20,24 @@ pub fn track_accent_color(color_idx: usize) -> [u8; 3] {
     TRACK_PALETTE[color_idx % TRACK_PALETTE.len()]
 }
 
-fn default_true() -> bool {
-    true
-}
-
-fn default_100() -> f32 {
-    100.0
-}
-
 fn default_audio_db() -> f32 {
     -3.0
 }
 
-fn default_audio_color() -> usize {
-    5
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AudioTrack {
     pub id: u64,
     pub name: String,
     pub file_path: String,
-    #[serde(default)]
     pub offset_ms: f32,
-    #[serde(default = "default_audio_db")]
     pub volume_db: f32,
-    #[serde(default)]
     pub pan: f32,
-    #[serde(default)]
     pub mute: bool,
-    #[serde(default)]
     pub solo: bool,
-    #[serde(default = "default_audio_color")]
     pub color_idx: usize,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PitchPoint {
     /// 相对于音符起点的毫秒偏移
     pub x_ms: f32,
@@ -67,8 +47,12 @@ pub struct PitchPoint {
     pub shape: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Vibrato {
+    pub start_pct: f32,
+    pub end_pct: f32,
+    pub frequency_hz: f32,
+    /// Compatibility fields kept in sync with the explicit range and frequency.
     pub length_pct: f32,
     pub period_ms: f32,
     pub depth_cents: f32,
@@ -80,6 +64,9 @@ pub struct Vibrato {
 impl Default for Vibrato {
     fn default() -> Self {
         Self {
+            start_pct: 100.0,
+            end_pct: 100.0,
+            frequency_hz: 5.7,
             length_pct: 0.0,
             period_ms: 175.0,
             depth_cents: 25.0,
@@ -90,27 +77,28 @@ impl Default for Vibrato {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Note {
     pub id: u64,
     pub pos_tick: i64,
     pub dur_tick: i64,
     pub tone: i32,
     pub lyric: String,
+    pub phoneme: String,
     pub velocity: f32,
-    #[serde(default = "default_100")]
     pub dynamics: f32,
-    #[serde(default = "default_100")]
     pub breath_hb: f32,
-    #[serde(default)]
     pub tension_ht: f32,
-    #[serde(default)]
     pub gender_g: f32,
     pub flags: String,
     pub pitch_points: Vec<PitchPoint>,
-    #[serde(default = "default_true")]
     pub snap_first: bool,
     pub vibrato: Vibrato,
+}
+
+pub fn is_sil_note(note: &Note) -> bool {
+    let is_sil = |text: &str| matches!(text.trim().to_ascii_lowercase().as_str(), "sil" | "<sil>");
+    is_sil(&note.lyric) || is_sil(&note.phoneme)
 }
 
 impl Note {
@@ -128,6 +116,7 @@ impl Note {
             dur_tick,
             tone,
             lyric,
+            phoneme: String::new(),
             velocity: 100.0,
             dynamics: 100.0,
             breath_hb: 100.0,
@@ -159,23 +148,20 @@ impl Note {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Track {
     pub name: String,
     pub singer_name: String,
     pub color_override: String,
     pub volume_db: f32,
-    #[serde(default)]
     pub pan: f32,
     pub mute: bool,
-    #[serde(default)]
     pub solo: bool,
-    #[serde(default)]
     pub color_idx: usize,
     pub flags: String,
     pub notes: Vec<Note>,
-    #[serde(default)]
     pub pitch_curve: BTreeMap<i64, f32>,
+    pub segment_cuts: Vec<i64>,
 }
 
 impl Default for Track {
@@ -192,6 +178,7 @@ impl Default for Track {
             flags: String::new(),
             notes: Vec::new(),
             pitch_curve: BTreeMap::new(),
+            segment_cuts: Vec::new(),
         }
     }
 }
@@ -345,18 +332,24 @@ impl Track {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Project {
     pub name: String,
     pub bpm: f32,
+    pub tempo_map: Vec<TempoEvent>,
     pub beats_per_bar: u32,
     pub beat_unit: u32,
     pub resolution: i64,
     pub tracks: Vec<Track>,
-    #[serde(default)]
     pub audio_tracks: Vec<AudioTrack>,
     pub active_track: usize,
     pub next_note_id: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TempoEvent {
+    pub tick: i64,
+    pub bpm: f32,
 }
 
 impl Project {
@@ -364,6 +357,7 @@ impl Project {
         Self {
             name: "未命名工程".into(),
             bpm: 120.0,
+            tempo_map: Vec::new(),
             beats_per_bar: 4,
             beat_unit: 4,
             resolution: 480,
@@ -372,6 +366,33 @@ impl Project {
             active_track: 0,
             next_note_id: 1,
         }
+    }
+
+    pub fn bpm_at_tick(&self, tick: i64) -> f32 {
+        self.tempo_map.iter().take_while(|event| event.tick <= tick)
+            .last().map(|event| event.bpm).unwrap_or(self.bpm)
+            .clamp(30.0, 300.0)
+    }
+
+    pub fn set_tempo_at_tick(&mut self, tick: i64, bpm: f32) {
+        let bpm = bpm.clamp(30.0, 300.0);
+        if tick <= 0 {
+            self.bpm = bpm;
+            self.tempo_map.clear();
+            return;
+        }
+        if let Some(event) = self.tempo_map.iter_mut().find(|event| event.tick == tick) {
+            event.bpm = bpm;
+        } else {
+            self.tempo_map.push(TempoEvent { tick, bpm });
+            self.tempo_map.sort_by_key(|event| event.tick);
+        }
+    }
+
+    pub fn remove_tempo_at_tick(&mut self, tick: i64) -> bool {
+        let old_len = self.tempo_map.len();
+        self.tempo_map.retain(|event| event.tick != tick);
+        old_len != self.tempo_map.len()
     }
 
     pub fn demo_melody() -> Self {
@@ -401,6 +422,9 @@ impl Project {
             };
             let vib = if vib_depth > 0.0 {
                 Vibrato {
+                    start_pct: 38.0,
+                    end_pct: 100.0,
+                    frequency_hz: 1000.0 / 175.0,
                     length_pct: 62.0,
                     period_ms: 175.0,
                     depth_cents: vib_depth,
@@ -417,6 +441,7 @@ impl Project {
                 dur_tick: dur,
                 tone,
                 lyric: lyric.to_string(),
+                phoneme: String::new(),
                 velocity: 100.0,
                 dynamics: dyn_v,
                 breath_hb: 100.0,
@@ -437,6 +462,7 @@ impl Project {
         Self {
             name: "示例乐句 - 胧月".into(),
             bpm: 110.0,
+            tempo_map: Vec::new(),
             beats_per_bar: 4,
             beat_unit: 4,
             resolution: 480,
@@ -452,6 +478,7 @@ impl Project {
                 flags: String::new(),
                 notes,
                 pitch_curve: BTreeMap::new(),
+                segment_cuts: Vec::new(),
             }],
             audio_tracks: Vec::new(),
             active_track: 0,
@@ -488,6 +515,7 @@ impl Project {
             flags: String::new(),
             notes: Vec::new(),
             pitch_curve: BTreeMap::new(),
+            segment_cuts: Vec::new(),
         });
         self.active_track = idx;
         idx
@@ -542,243 +570,352 @@ impl Project {
             .sort_by_key(|n| (n.pos_tick, n.id));
     }
 
-    pub fn save_json(&self, path: &Path) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(self).map_err(|e| format!("序列化工程失败: {e}"))?;
-        std::fs::write(path, json).map_err(|e| format!("保存工程失败: {e}"))
-    }
-
-    pub fn load_json(path: &Path) -> Result<Self, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("读取工程失败: {e}"))?;
-        let mut proj: Project =
-            serde_json::from_str(&text).map_err(|e| format!("解析 .e2sproj 失败: {e}"))?;
-        if proj.tracks.is_empty() {
-            proj.tracks.push(Track::default());
-        }
-        proj.active_track = proj.active_track.min(proj.tracks.len() - 1);
-        let max_note_id = proj
-            .tracks
-            .iter()
-            .flat_map(|t| t.notes.iter().map(|n| n.id))
-            .max()
-            .unwrap_or(0);
-        let max_audio_id = proj.audio_tracks.iter().map(|a| a.id).max().unwrap_or(0);
-        let max_id = max_note_id.max(max_audio_id);
-        if proj.next_note_id <= max_id {
-            proj.next_note_id = max_id + 1;
-        }
-        Ok(proj)
-    }
-
-    /// 只读导入 OpenUtau .ustx 工程文件（不修改源文件）
-    pub fn import_ustx(path: &Path) -> Result<Self, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("读取 .ustx 失败: {e}"))?;
-        let docs =
-            yaml_rust2::YamlLoader::load_from_str(&text).map_err(|e| format!("解析 YAML 失败: {e}"))?;
-        let root = docs
-            .first()
-            .and_then(|d| d.as_hash())
-            .ok_or("无效的 .ustx 根节点")?;
-
-        let name = y_str(root, "name").unwrap_or_else(|| {
-            path.file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Imported USTX".into())
-        });
-        let resolution = y_i64(root, "resolution").unwrap_or(480).max(1);
-        let mut bpm = y_f32(root, "bpm").unwrap_or(120.0);
-        if let Some(tempos) = y_get(root, "tempos").and_then(|v| v.as_vec()) {
-            if let Some(first) = tempos.first().and_then(|v| v.as_hash()) {
-                if let Some(b) = y_f32(first, "bpm") {
-                    bpm = b;
-                }
-            }
-        }
-        bpm = bpm.clamp(20.0, 400.0);
-
-        let mut beats_per_bar = 4u32;
-        let mut beat_unit = 4u32;
-        if let Some(ts_list) = y_get(root, "time_signatures").and_then(|v| v.as_vec()) {
-            if let Some(first) = ts_list.first().and_then(|v| v.as_hash()) {
-                if let Some(v) = y_i64(first, "beat_per_bar") {
-                    beats_per_bar = v.clamp(1, 32) as u32;
-                }
-                if let Some(v) = y_i64(first, "beat_unit") {
-                    beat_unit = v.clamp(1, 32) as u32;
-                }
-            }
-        }
-
-        let mut tracks = Vec::new();
-        if let Some(y_tracks) = y_get(root, "tracks").and_then(|v| v.as_vec()) {
-            for (idx, yt) in y_tracks.iter().enumerate() {
-                if let Some(th) = yt.as_hash() {
-                    tracks.push(Track {
-                        name: y_str(th, "track_name").unwrap_or_else(|| format!("音轨 {}", idx + 1)),
-                        singer_name: y_str(th, "singer").unwrap_or_default(),
-                        color_override: String::new(),
-                        volume_db: 0.0, // 导入单轨试听统一从 0dB 起步，避免原工程 +7.3dB 推子过载
-                        pan: (y_f32(th, "pan").unwrap_or(0.0) / 100.0).clamp(-1.0, 1.0),
-                        mute: y_bool(th, "mute").unwrap_or(false),
-                        solo: y_bool(th, "solo").unwrap_or(false),
-                        color_idx: idx % TRACK_PALETTE.len(),
-                        flags: String::new(),
-                        notes: Vec::new(),
-                        pitch_curve: BTreeMap::new(),
-                    });
-                }
-            }
-        }
-        if tracks.is_empty() {
-            tracks.push(Track::default());
-        }
-
-        let mut next_id = 1u64;
-        if let Some(parts) = y_get(root, "voice_parts").and_then(|v| v.as_vec()) {
-            for part in parts {
-                let Some(ph) = part.as_hash() else { continue };
-                let track_no = y_i64(ph, "track_no").unwrap_or(0).max(0) as usize;
-                let part_pos = y_i64(ph, "position").unwrap_or(0);
-                while tracks.len() <= track_no {
-                    let c = tracks.len() % TRACK_PALETTE.len();
-                    tracks.push(Track {
-                        name: format!("音轨 {}", tracks.len() + 1),
-                        color_idx: c,
-                        ..Track::default()
-                    });
-                }
-                let Some(y_notes) = y_get(ph, "notes").and_then(|v| v.as_vec()) else {
+    /// Import a native Easy2Sound .e2s song into the Studio piano roll.
+    pub fn import_e2s(path: &Path) -> Result<Self, String> {
+        let source = easy2sound::e2s::parse_e2s_file(path)
+            .map_err(|e| format!("读取 .e2s 失败: {e}"))?;
+        if !source.tracks.is_empty() {
+            let mut project = Self::empty();
+            project.name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Imported E2S".into());
+            project.bpm = source.tempo.max(20.0);
+            let mut tracks = Vec::new();
+            let mut tempo_events = Vec::new();
+            let mut current_tempo = project.bpm;
+            let resolution = project.resolution;
+            for source_track in source.tracks {
+                if let Some(file) = source_track.file {
+                    let audio_idx = project.add_audio_track(&file);
+                    let audio = &mut project.audio_tracks[audio_idx];
+                    if !source_track.name.is_empty() { audio.name = source_track.name; }
+                    audio.volume_db = if source_track.volume > 0.0 { 20.0 * source_track.volume.log10() } else { -90.0 };
+                    audio.pan = source_track.pan;
+                    audio.offset_ms = source_track.offset_ms;
+                    audio.mute = source_track.mute;
+                    audio.solo = source_track.solo;
                     continue;
-                };
-                for yn in y_notes {
-                    let Some(nh) = yn.as_hash() else { continue };
-                    let pos_tick = part_pos + y_i64(nh, "position").unwrap_or(0);
-                    let dur_tick = y_i64(nh, "duration").unwrap_or(240).max(15);
-                    let tone = y_i64(nh, "tone").unwrap_or(60).clamp(24, 108) as i32;
-                    let lyric = y_str(nh, "lyric").unwrap_or_else(|| "あ".into());
-
-                    let mut pitch_points = Vec::new();
-                    let mut snap_first = true;
-                    if let Some(p_hash) = y_get(nh, "pitch").and_then(|v| v.as_hash()) {
-                        if let Some(sf) = y_bool(p_hash, "snap_first") {
-                            snap_first = sf;
-                        }
-                        if let Some(data) = y_get(p_hash, "data").and_then(|v| v.as_vec()) {
-                            for pt in data {
-                                if let Some(pth) = pt.as_hash() {
-                                    let x_ms = y_f32(pth, "x").unwrap_or(0.0);
-                                    let y_cents = y_f32(pth, "y").unwrap_or(0.0) * 10.0;
-                                    let shape = y_str(pth, "shape").unwrap_or_else(|| "io".into());
-                                    pitch_points.push(PitchPoint { x_ms, y_cents, shape });
-                                }
-                            }
-                        }
-                    }
-                    if pitch_points.is_empty() {
-                        pitch_points = Note::default_pitch_points();
-                    }
-
-                    let mut vib = Vibrato::default();
-                    if let Some(vh) = y_get(nh, "vibrato").and_then(|v| v.as_hash()) {
-                        vib.length_pct = y_f32(vh, "length").unwrap_or(0.0).clamp(0.0, 100.0);
-                        vib.period_ms = y_f32(vh, "period").unwrap_or(175.0).clamp(40.0, 800.0);
-                        vib.depth_cents = y_f32(vh, "depth").unwrap_or(25.0).clamp(0.0, 200.0);
-                        vib.fade_in_pct = y_f32(vh, "in").unwrap_or(15.0).clamp(0.0, 100.0);
-                        vib.fade_out_pct = y_f32(vh, "out").unwrap_or(15.0).clamp(0.0, 100.0);
-                        vib.shift_pct = y_f32(vh, "shift").unwrap_or(0.0).clamp(0.0, 100.0);
-                    }
-
-                    let mut velocity = 100.0f32;
-                    let mut dynamics = 100.0f32;
-                    let mut breath_hb = 100.0f32;
-                    let mut gender_g = 0.0f32;
-                    if let Some(exps) = y_get(nh, "phoneme_expressions").and_then(|v| v.as_vec()) {
-                        for e in exps {
-                            if let Some(eh) = e.as_hash() {
-                                let abbr = y_str(eh, "abbr").unwrap_or_default();
-                                if let Some(val) = y_f32(eh, "value") {
-                                    match abbr.as_str() {
-                                        "vel" => velocity = val.clamp(0.0, 200.0),
-                                        "vol" => dynamics = val.clamp(0.0, 200.0),
-                                        "gen" => gender_g = val.clamp(-300.0, 300.0),
-                                        "bre" => breath_hb = (100.0 + val).clamp(0.0, 250.0),
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    tracks[track_no].notes.push(Note {
-                        id: next_id,
-                        pos_tick,
-                        dur_tick,
-                        tone,
-                        lyric,
-                        velocity,
-                        dynamics,
-                        breath_hb,
-                        tension_ht: 0.0,
-                        gender_g,
-                        flags: String::new(),
-                        pitch_points,
-                        snap_first,
-                        vibrato: vib,
-                    });
-                    next_id += 1;
                 }
-                if let Some(curves) = y_get(ph, "curves").and_then(|v| v.as_vec()) {
-                    for curve in curves {
-                        let Some(ch) = curve.as_hash() else { continue };
-                        if y_str(ch, "abbr").as_deref() != Some("pitd") {
-                            continue;
-                        }
-                        let xs: Vec<i64> = y_get(ch, "xs")
-                            .and_then(|v| v.as_vec())
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let ys: Vec<f32> = y_get(ch, "ys")
-                            .and_then(|v| v.as_vec())
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|v| v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)).map(|f| f as f32))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        for (x, y) in xs.into_iter().zip(ys.into_iter()) {
-                            let abs_t = (part_pos + x).max(0);
-                            tracks[track_no].pitch_curve.insert(abs_t, y.clamp(-1200.0, 1200.0));
+                let mut track = Track::default();
+                track.name = if source_track.name.is_empty() { format!("音轨 {}", tracks.len() + 1) } else { source_track.name };
+                track.singer_name = if source_track.singer.is_empty() { source.singer.clone() } else { source_track.singer };
+                track.volume_db = if source_track.volume > 0.0 { 20.0 * source_track.volume.log10() } else { -90.0 };
+                track.pan = source_track.pan;
+                track.mute = source_track.mute;
+                track.solo = source_track.solo;
+                track.segment_cuts = source_track.segment_cuts;
+                let mut tick = 0i64;
+                for raw in source_track.notes {
+                    if let Some(bpm) = raw.tempo {
+                        if (bpm - current_tempo).abs() > 0.01 {
+                            if tick > 0 { tempo_events.push(TempoEvent { tick, bpm: bpm.clamp(30.0, 300.0) }); }
+                            else { project.bpm = bpm.clamp(30.0, 300.0); }
+                            current_tempo = bpm;
                         }
                     }
-                    tracks[track_no].prune_zero_pitch_curve();
+                    let dur = (raw.length.max(1) as i64 * resolution / 480).max(1);
+                    let lyric = if raw.lyric.trim().is_empty() { raw.phoneme.clone() } else { raw.lyric.clone() };
+                    let mut note = Note::new_default(
+                        project.next_note_id,
+                        tick,
+                        dur,
+                        raw.note_num.unwrap_or_else(|| easy2sound::e2s::note_name_to_midi(&raw.pitch)),
+                        lyric,
+                    );
+                    project.next_note_id += 1;
+                    note.phoneme = if raw.extra.contains_key("phoneme") { raw.phoneme.clone() } else { String::new() };
+                    note.dynamics = raw.volume.clamp(0.0, 200.0);
+                    note.velocity = raw.velocity.clamp(0, 400) as f32;
+                    note.breath_hb = 100.0 + raw.breath.clamp(0.0, 100.0);
+                    note.tension_ht = raw.tension.clamp(-100.0, 100.0);
+                    note.gender_g = raw.gender.clamp(-100.0, 100.0);
+                    note.vibrato = parse_e2s_vibrato(&raw.vibrato, &raw);
+                    note.pitch_points = parse_e2s_pitch_points(&raw, source.tempo);
+                    track.notes.push(note);
+                    tick += dur;
+                }
+                tracks.push(track);
+            }
+            project.tempo_map = tempo_events;
+            project.tracks = if tracks.is_empty() { vec![Track::default()] } else { tracks };
+            project.active_track = 0;
+            return Ok(project);
+        }
+        let mut project = Self::empty();
+        project.name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Imported E2S".into());
+        project.bpm = source.tempo.max(20.0);
+        let resolution = project.resolution;
+        let track = project.active_track_mut();
+        track.name = source.singer.clone();
+        track.singer_name = source.singer;
+        let mut tick = 0i64;
+        let mut current_tempo = source.tempo.max(20.0);
+        let mut base_tempo = current_tempo;
+        let mut tempo_events = Vec::new();
+        for (idx, n) in source.notes.iter().enumerate() {
+            if let Some(bpm) = n.tempo {
+                if (bpm - current_tempo).abs() > 0.01 {
+                    if tick <= 0 {
+                        base_tempo = bpm.clamp(30.0, 300.0);
+                    } else {
+                        tempo_events.push(TempoEvent { tick, bpm: bpm.clamp(30.0, 300.0) });
+                    }
+                    current_tempo = bpm;
                 }
             }
+            let dur = (n.length.max(1) as i64 * resolution / 480).max(1);
+            let lyric = if n.lyric.trim().is_empty() { n.phoneme.clone() } else { n.lyric.clone() };
+            let mut note = Note::new_default(
+                idx as u64 + 1, tick, dur,
+                n.note_num.unwrap_or_else(|| easy2sound::e2s::note_name_to_midi(&n.pitch)),
+                lyric,
+            );
+            note.phoneme = if n.extra.contains_key("phoneme") { n.phoneme.clone() } else { String::new() };
+            note.dynamics = n.volume.clamp(0.0, 200.0);
+            note.velocity = n.velocity.clamp(0, 200) as f32;
+            note.breath_hb = 100.0 + n.breath.clamp(0.0, 100.0);
+            note.tension_ht = n.tension.clamp(-100.0, 100.0);
+            note.gender_g = n.gender.clamp(-100.0, 100.0);
+            note.vibrato = parse_e2s_vibrato(&n.vibrato, n);
+            note.pitch_points = parse_e2s_pitch_points(n, source.tempo);
+            track.notes.push(note);
+            tick += dur;
         }
-
-        for t in &mut tracks {
-            t.notes.sort_by_key(|n| (n.pos_tick, n.id));
-        }
-
-        let active_track = tracks
-            .iter()
-            .position(|t| !t.notes.is_empty())
-            .unwrap_or(0);
-
-        Ok(Project {
-            name,
-            bpm,
-            beats_per_bar,
-            beat_unit,
-            resolution,
-            tracks,
-            audio_tracks: Vec::new(),
-            active_track,
-            next_note_id: next_id,
-        })
+        project.bpm = base_tempo;
+        project.tempo_map = tempo_events;
+        project.next_note_id = project.active_track().notes.len() as u64 + 1;
+        Ok(project)
     }
+
+    /// Import a MUE2S multi-track container and its referenced E2S score files.
+    pub fn import_mue2s(path: &Path) -> Result<Self, String> {
+        let sources = easy2sound::mue2s::parse_mue2s(path).map_err(|e| format!("读取 .mue2s 失败: {e}"))?;
+        if sources.is_empty() { return Err(".mue2s 中没有音轨".into()); }
+        let mut project = Self::empty();
+        project.name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Imported MUE2S".into());
+        let mut tracks = Vec::with_capacity(sources.len());
+        for source in sources {
+            let ext = source.file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if matches!(ext.as_str(), "wav" | "mp3" | "flac" | "ogg" | "m4a" | "aac" | "aiff") {
+                let index = project.add_audio_track(&source.file);
+                project.audio_tracks[index].name = source.name;
+                project.audio_tracks[index].volume_db = if source.volume > 0.0 { 20.0 * source.volume.log10() } else { -90.0 };
+                continue;
+            }
+            let score = easy2sound::e2s::parse_e2s_file(&source.file)
+                .map_err(|e| format!("读取音轨 {} 失败: {e}", source.file.display()))?;            if tracks.is_empty() { project.bpm = score.tempo.max(20.0); }
+            let is_first_vocal_track = tracks.is_empty();
+            let mut track = Track::default();
+            track.name = source.name;
+            track.segment_cuts = source.segment_cuts;
+            track.singer_name = score.singer;
+            track.volume_db = if source.volume > 0.0 { 20.0 * source.volume.log10() } else { -90.0 };
+            let mut tick = 0i64;
+            for n in score.notes {
+                if is_first_vocal_track {
+                    if let Some(bpm) = n.tempo {
+                        if (bpm - project.bpm_at_tick(tick)).abs() > 0.01 {
+                            project.set_tempo_at_tick(tick, bpm);
+                        }
+                    }
+                }
+                let dur = (n.length.max(1) as i64 * project.resolution / 480).max(1);
+                let lyric = if n.lyric.trim().is_empty() { n.phoneme.clone() } else { n.lyric.clone() };
+                let mut note = Note::new_default(
+                    project.next_note_id, tick, dur,
+                    n.note_num.unwrap_or_else(|| easy2sound::e2s::note_name_to_midi(&n.pitch)),
+                    lyric,
+                );
+                note.phoneme = if n.extra.contains_key("phoneme") { n.phoneme.clone() } else { String::new() };
+                note.dynamics = n.volume.clamp(0.0, 200.0);
+                note.velocity = n.velocity.clamp(0, 200) as f32;
+                note.breath_hb = 100.0 + n.breath.clamp(0.0, 100.0);
+                note.tension_ht = n.tension.clamp(-100.0, 100.0);
+                note.gender_g = n.gender.clamp(-100.0, 100.0);
+                note.vibrato = parse_e2s_vibrato(&n.vibrato, &n);
+                note.pitch_points = parse_e2s_pitch_points(&n, score.tempo);
+                track.notes.push(note);
+                project.next_note_id += 1;
+                tick += dur;
+            }
+            tracks.push(track);
+        }
+        project.tracks = tracks;
+        Ok(project)
+    }
+
+    /// Save all voice and audio tracks in one native multi-track .e2s file.
+    pub fn save_e2s(&self, path: &Path) -> Result<(), String> {
+        let mut output = easy2sound::e2s::E2sProject::default();
+        output.singer = self.tracks.first().map(|track| track.singer_name.clone()).unwrap_or_default();
+        output.tempo = self.bpm;
+        for track in &self.tracks {
+            let mut saved_track = easy2sound::e2s::E2sTrack {
+                name: track.name.clone(),
+                singer: track.singer_name.clone(),
+                volume: 10.0f32.powf(track.volume_db / 20.0),
+                pan: track.pan,
+                mute: track.mute,
+                solo: track.solo,
+                segment_cuts: track.segment_cuts.clone(),
+                ..Default::default()
+            };
+            let mut ordered = track.notes.iter().collect::<Vec<_>>();
+            ordered.sort_by_key(|n| (n.pos_tick, n.id));
+            let mut cursor_tick = 0i64;
+            let mut previous_tempo = self.bpm;
+            for note in ordered {
+                let start_tick = note.pos_tick.max(0);
+                let note_tempo = self.bpm_at_tick(start_tick);
+                let tempo_override = if (note_tempo - previous_tempo).abs() > 0.01 {
+                    previous_tempo = note_tempo;
+                    Some(note_tempo)
+                } else {
+                    None
+                };
+                let gap = start_tick.saturating_sub(cursor_tick);
+                if gap > 0 {
+                    saved_track.notes.push(easy2sound::e2s::Note {
+                        lyric: "sil".into(),
+                        length: gap.min(i32::MAX as i64) as i32,
+                        ..Default::default()
+                    });
+                }
+
+                let dur = note.dur_tick.max(1).min(i32::MAX as i64) as i32;
+                let mut xs = Vec::new();
+                let mut ys = Vec::new();
+                for point in &note.pitch_points {
+                    let tick = point.x_ms * self.bpm.max(1.0) / 60_000.0 * self.resolution as f32;
+                    xs.push(tick);
+                    ys.push(point.y_cents);
+                }
+                let note_end_tick = start_tick.saturating_add(dur as i64);
+                for (&tick, &cents) in track.pitch_curve.range(start_tick..=note_end_tick) {
+                    let x_ms = (tick - start_tick) as f32 * 60_000.0 / (self.bpm.max(1.0) * self.resolution as f32);
+                    xs.push(x_ms * self.bpm.max(1.0) / 60_000.0 * self.resolution as f32);
+                    ys.push(cents);
+                }
+                let mut points = xs.into_iter().zip(ys).collect::<Vec<_>>();
+                points.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+                let mut saved = easy2sound::e2s::Note {
+                    pitch: midi_to_name(note.tone),
+                    note_num: Some(note.tone),
+                    length: dur,
+                    lyric: note.lyric.clone(),
+                    tempo: tempo_override,
+                    phoneme: note.phoneme.clone(),
+                    velocity: note.velocity.round().clamp(0.0, 400.0) as i32,
+                    volume: note.dynamics,
+                    breath: (note.breath_hb - 100.0).clamp(0.0, 100.0),
+                    tension: note.tension_ht,
+                    gender: note.gender_g,
+                    vibrato: if note.vibrato.end_pct > note.vibrato.start_pct {
+                        format!("{:.2},{:.2},{:.3},{:.2},{:.2},{:.2},{:.2}", note.vibrato.start_pct, note.vibrato.end_pct, note.vibrato.frequency_hz, note.vibrato.depth_cents, note.vibrato.fade_in_pct, note.vibrato.fade_out_pct, note.vibrato.shift_pct)
+                    } else { String::new() },
+                    ..Default::default()
+                };
+                if !points.is_empty() {
+                    saved.pt_x = points.iter().map(|(x, _)| format!("{x:.2}")).collect::<Vec<_>>().join(",");
+                    saved.pt_y = points.iter().map(|(_, y)| format!("{y:.2}")).collect::<Vec<_>>().join(",");
+                }
+                saved_track.notes.push(saved);
+                cursor_tick = cursor_tick.max(start_tick.saturating_add(dur as i64));
+            }
+            output.tracks.push(saved_track);
+        }
+        for track in &self.audio_tracks {
+            output.tracks.push(easy2sound::e2s::E2sTrack {
+                name: track.name.clone(),
+                file: Some(PathBuf::from(&track.file_path)),
+                volume: 10.0f32.powf(track.volume_db / 20.0),
+                pan: track.pan,
+                offset_ms: track.offset_ms,
+                mute: track.mute,
+                solo: track.solo,
+                ..Default::default()
+            });
+        }
+        easy2sound::e2s::write_e2s_file(path, &output).map_err(|e| format!("保存工程失败: {e}"))
+    }
+
+    /// Compatibility alias for callers that used the former MUE2S save method.
+    pub fn save_mue2s(&self, path: &Path) -> Result<(), String> {
+        self.save_e2s(path)
+    }
+
+}
+
+fn parse_e2s_vibrato(raw: &str, note: &easy2sound::e2s::Note) -> Vibrato {
+    let values: Vec<f32> = raw.split(',').filter_map(|part| part.trim().parse().ok()).collect();
+    if values.len() >= 7 {
+        let start = values[0].clamp(0.0, 100.0);
+        let end = values[1].clamp(start, 100.0);
+        let frequency = values[2].clamp(1.0, 15.0);
+        return Vibrato {
+            start_pct: start,
+            end_pct: end,
+            frequency_hz: frequency,
+            length_pct: end - start,
+            period_ms: 1000.0 / frequency,
+            depth_cents: values[3].clamp(0.0, 200.0),
+            fade_in_pct: values[4].clamp(0.0, 100.0),
+            fade_out_pct: values[5].clamp(0.0, 100.0),
+            shift_pct: values[6].clamp(0.0, 100.0),
+        };
+    }
+    if values.len() >= 3 {
+        let length = values[0].clamp(0.0, 100.0);
+        let period = values[1].clamp(5.0, 500.0);
+        return Vibrato {
+            start_pct: 100.0 - length,
+            end_pct: 100.0,
+            frequency_hz: 1000.0 / period,
+            length_pct: length,
+            period_ms: period,
+            depth_cents: values[2].clamp(0.0, 200.0),
+            fade_in_pct: values.get(3).copied().unwrap_or(15.0).clamp(0.0, 100.0),
+            fade_out_pct: values.get(4).copied().unwrap_or(15.0).clamp(0.0, 100.0),
+            shift_pct: values.get(5).copied().unwrap_or(0.0).clamp(0.0, 100.0),
+        };
+    }
+    if let (Ok(start), Ok(end), Ok(raw_hz), Ok(depth)) = (
+        note.vib_start.parse::<f32>(), note.vib_end.parse::<f32>(),
+        note.vib_hz.parse::<f32>(), note.vib_hard.parse::<f32>(),
+    ) {
+        let start_pct = (start / note.length.max(1) as f32 * 100.0).clamp(0.0, 100.0);
+        let end_pct = (end / note.length.max(1) as f32 * 100.0).clamp(start_pct, 100.0);
+        let frequency_hz = if raw_hz > 0.0 { (raw_hz / 10.0).clamp(1.0, 15.0) } else { 1000.0 / 175.0 };
+        return Vibrato {
+            start_pct,
+            end_pct,
+            frequency_hz,
+            length_pct: end_pct - start_pct,
+            period_ms: 1000.0 / frequency_hz,
+            depth_cents: depth.clamp(0.0, 200.0),
+            ..Vibrato::default()
+        };
+    }
+    Vibrato::default()
+}
+
+fn parse_e2s_pitch_points(note: &easy2sound::e2s::Note, bpm: f32) -> Vec<PitchPoint> {
+    let xs: Vec<f32> = note.pt_x.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    let ys: Vec<f32> = note.pt_y.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    if !xs.is_empty() && xs.len() == ys.len() {
+        return xs.into_iter().zip(ys).map(|(tick, y)| PitchPoint {
+            x_ms: easy2sound::e2s::ticks_to_ms(tick, bpm),
+            y_cents: y,
+            shape: "io".into(),
+        }).collect();
+    }
+    if let Some(cents) = easy2sound::e2s::decode_pitch_string(&note.pitch_string) {
+        return cents.into_iter().enumerate().step_by(4).map(|(idx, y)| PitchPoint {
+            x_ms: easy2sound::e2s::ticks_to_ms((idx * 5) as f32, bpm),
+            y_cents: y,
+            shape: "io".into(),
+        }).collect();
+    }
+    Note::default_pitch_points()
 }
 
 pub fn tick_to_ms(tick: i64, bpm: f32, resolution: i64) -> f32 {
@@ -799,33 +936,4 @@ pub fn midi_to_name(midi: i32) -> String {
     let idx = midi.rem_euclid(12) as usize;
     let octave = midi.div_euclid(12) - 1;
     format!("{}{octave}", NOTE_NAMES[idx])
-}
-
-fn y_get<'a>(map: &'a yaml_rust2::yaml::Hash, key: &str) -> Option<&'a Yaml> {
-    map.get(&Yaml::String(key.to_string()))
-}
-
-fn y_str(map: &yaml_rust2::yaml::Hash, key: &str) -> Option<String> {
-    y_get(map, key).and_then(|v| match v {
-        Yaml::String(s) => Some(s.clone()),
-        Yaml::Integer(i) => Some(i.to_string()),
-        Yaml::Real(r) => Some(r.clone()),
-        _ => None,
-    })
-}
-
-fn y_i64(map: &yaml_rust2::yaml::Hash, key: &str) -> Option<i64> {
-    y_get(map, key).and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
-}
-
-fn y_f32(map: &yaml_rust2::yaml::Hash, key: &str) -> Option<f32> {
-    y_get(map, key).and_then(|v| {
-        v.as_f64()
-            .or_else(|| v.as_i64().map(|i| i as f64))
-            .map(|f| f as f32)
-    })
-}
-
-fn y_bool(map: &yaml_rust2::yaml::Hash, key: &str) -> Option<bool> {
-    y_get(map, key).and_then(|v| v.as_bool())
 }

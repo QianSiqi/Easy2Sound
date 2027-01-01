@@ -59,6 +59,12 @@ pub struct UiPrefs {
     pub portrait_opacity: f32,
     #[serde(default = "default_portrait_scale")]
     pub portrait_scale: f32,
+    #[serde(default)]
+    pub acoustic_model_dir: Option<String>,
+    #[serde(default)]
+    pub vocoder_path: Option<String>,
+    #[serde(default)]
+    pub phonemer_path: Option<String>,
 }
 
 impl Default for UiPrefs {
@@ -69,6 +75,9 @@ impl Default for UiPrefs {
             custom_portrait_path: None,
             portrait_opacity: default_portrait_opacity(),
             portrait_scale: default_portrait_scale(),
+            acoustic_model_dir: None,
+            vocoder_path: None,
+            phonemer_path: None,
         }
     }
 }

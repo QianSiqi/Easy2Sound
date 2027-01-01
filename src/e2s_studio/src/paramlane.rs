@@ -6,7 +6,7 @@ use eframe::egui::{
 
 use crate::i18n::{tr, Lang};
 use crate::pianoroll::{PianoRollState, KEYBOARD_W};
-use crate::project::{tick_to_ms, Note, Project, Track};
+use crate::project::{is_sil_note, tick_to_ms, Note, Project, Track};
 use crate::synth::eval_connected_total_pitch_cents;
 
 const BG_BAR: Color32 = Color32::from_rgb(36, 38, 43);
@@ -74,7 +74,7 @@ impl ParamKind {
         match self {
             ParamKind::Dynamics => (0.0, 200.0, 100.0),
             ParamKind::Velocity => (20.0, 200.0, 100.0),
-            ParamKind::Breath => (0.0, 250.0, 100.0),
+            ParamKind::Breath => (0.0, 100.0, 0.0),
             ParamKind::Tension => (-100.0, 100.0, 0.0),
             ParamKind::Gender => (-300.0, 300.0, 0.0),
             ParamKind::Vibrato => (0.0, 120.0, 0.0),
@@ -86,10 +86,10 @@ impl ParamKind {
         match self {
             ParamKind::Dynamics => n.dynamics,
             ParamKind::Velocity => n.velocity,
-            ParamKind::Breath => n.breath_hb,
+            ParamKind::Breath => (n.breath_hb - 100.0).clamp(0.0, 100.0),
             ParamKind::Tension => n.tension_ht,
             ParamKind::Gender => n.gender_g,
-            ParamKind::Vibrato => if n.vibrato.length_pct > 0.5 { n.vibrato.depth_cents } else { 0.0 },
+            ParamKind::Vibrato => if n.vibrato.end_pct > n.vibrato.start_pct { n.vibrato.depth_cents } else { 0.0 },
             ParamKind::Pitch => n.pitch_points.first().map(|p| p.y_cents).unwrap_or(0.0),
         }
     }
@@ -100,16 +100,18 @@ impl ParamKind {
         match self {
             ParamKind::Dynamics => n.dynamics = v,
             ParamKind::Velocity => n.velocity = v,
-            ParamKind::Breath => n.breath_hb = v,
+            ParamKind::Breath => n.breath_hb = 100.0 + v,
             ParamKind::Tension => n.tension_ht = v,
             ParamKind::Gender => n.gender_g = v,
             ParamKind::Vibrato => {
                 n.vibrato.depth_cents = v;
-                n.vibrato.length_pct = if v > 1.0 {
-                    if n.vibrato.length_pct < 20.0 { 60.0 } else { n.vibrato.length_pct }
+                n.vibrato.start_pct = if v > 1.0 {
+                    if n.vibrato.end_pct - n.vibrato.start_pct < 20.0 { 40.0 } else { n.vibrato.start_pct }
                 } else {
-                    0.0
+                    100.0
                 };
+                n.vibrato.end_pct = if v > 1.0 { 100.0 } else { 100.0 };
+                n.vibrato.length_pct = n.vibrato.end_pct - n.vibrato.start_pct;
             }
             ParamKind::Pitch => {
                 if n.pitch_points.is_empty() {
@@ -138,7 +140,7 @@ impl ParamKind {
         match self {
             ParamKind::Dynamics => format!("DYN {:.0}", val),
             ParamKind::Velocity => format!("VEL {:.0}", val),
-            ParamKind::Breath => format!("Hb {:.0}", val),
+            ParamKind::Breath => format!("BRE {:.0}", val),
             ParamKind::Tension => format!("Ht {:+.0}", val),
             ParamKind::Gender => format!("g {:+.0}", val),
             ParamKind::Vibrato => format!("VIB {:.0}c", val),
@@ -158,10 +160,10 @@ impl ParamKind {
     fn has_edits(self, track: &Track) -> bool {
         if self == ParamKind::Pitch {
             return !track.pitch_curve.is_empty()
-                || track.notes.iter().any(|n| n.pitch_points.iter().any(|p| p.y_cents.abs() > 0.5));
+                || track.notes.iter().any(|n| !is_sil_note(n) && n.pitch_points.iter().any(|p| p.y_cents.abs() > 0.5));
         }
         let (_, _, def) = self.range_and_default();
-        track.notes.iter().any(|n| (self.get(n) - def).abs() > 0.5)
+        track.notes.iter().any(|n| !is_sil_note(n) && (self.get(n) - def).abs() > 0.5)
     }
 }
 
@@ -201,7 +203,7 @@ pub struct ParamLaneOutput {
 fn apply_ramp_to_notes(track: &mut Track, kind: ParamKind, t0: i64, v0: f32, t1: i64, v1: f32) -> bool {
     let mut changed = false;
     if t0 == t1 {
-        if let Some(note) = track.notes.iter_mut().find(|n| t0 >= n.pos_tick && t0 <= n.pos_tick + n.dur_tick) {
+        if let Some(note) = track.notes.iter_mut().find(|n| !is_sil_note(n) && t0 >= n.pos_tick && t0 <= n.pos_tick + n.dur_tick) {
             kind.set(note, v0);
             changed = true;
         }
@@ -211,6 +213,7 @@ fn apply_ramp_to_notes(track: &mut Track, kind: ParamKind, t0: i64, v0: f32, t1:
     let hi_t = t0.max(t1);
     let span = (t1 - t0) as f32;
     for note in &mut track.notes {
+        if is_sil_note(note) { continue; }
         let n_end = note.pos_tick + note.dur_tick;
         if n_end < lo_t || note.pos_tick > hi_t {
             continue;
@@ -385,7 +388,7 @@ impl ParamLaneState {
                                 trk.pitch_curve.clear();
                             }
                             for n in &mut trk.notes {
-                                k.reset(n);
+                                if !is_sil_note(n) { k.reset(n); }
                             }
                             out.edited = true;
                         }
@@ -401,7 +404,7 @@ impl ParamLaneState {
                                 let spans: Vec<(i64, i64)> = trk
                                     .notes
                                     .iter()
-                                    .filter(|n| sel.contains(&n.id))
+                                    .filter(|n| sel.contains(&n.id) && !is_sil_note(n))
                                     .map(|n| (n.pos_tick - 60, n.pos_tick + n.dur_tick + 60))
                                     .collect();
                                 for (t0, t1) in spans {
@@ -409,7 +412,7 @@ impl ParamLaneState {
                                 }
                             }
                             for n in &mut trk.notes {
-                                if sel.contains(&n.id) {
+                                if sel.contains(&n.id) && !is_sil_note(n) {
                                     k.reset(n);
                                 }
                             }
@@ -529,6 +532,7 @@ impl ParamLaneState {
         let notes_ref = &track_ref.notes;
         if self.active == ParamKind::Pitch {
             for (idx, note) in notes_ref.iter().enumerate() {
+                if is_sil_note(note) { continue; }
                 let x0 = tick_to_x(note.pos_tick);
                 let x1 = tick_to_x(note.pos_tick + note.dur_tick);
                 if x1 < canvas_rect.left() - 20.0 || x0 > canvas_rect.right() + 20.0 {
@@ -588,6 +592,7 @@ impl ParamLaneState {
             }
         } else {
             for note in notes_ref {
+                if is_sil_note(note) { continue; }
                 let x0 = tick_to_x(note.pos_tick);
                 let x1 = tick_to_x(note.pos_tick + note.dur_tick);
                 if x1 < canvas_rect.left() - 20.0 || x0 > canvas_rect.right() + 20.0 {
@@ -706,7 +711,7 @@ impl ParamLaneState {
                     let hi_t = prev_tick.max(cur_tick);
                     let mut any = false;
                     for n in &mut project.active_track_mut().notes {
-                        if n.pos_tick + n.dur_tick >= lo_t && n.pos_tick <= hi_t {
+                        if !is_sil_note(n) && n.pos_tick + n.dur_tick >= lo_t && n.pos_tick <= hi_t {
                             if !self.snapshot_pushed {
                                 out.push_undo = true;
                                 self.snapshot_pushed = true;
@@ -720,7 +725,7 @@ impl ParamLaneState {
                     if !self.snapshot_pushed {
                         let lo_t = prev_tick.min(cur_tick);
                         let hi_t = prev_tick.max(cur_tick);
-                        if project.active_track().notes.iter().any(|n| n.pos_tick + n.dur_tick >= lo_t && n.pos_tick <= hi_t) {
+                        if project.active_track().notes.iter().any(|n| !is_sil_note(n) && n.pos_tick + n.dur_tick >= lo_t && n.pos_tick <= hi_t) {
                             out.push_undo = true;
                             self.snapshot_pushed = true;
                         }
@@ -792,7 +797,7 @@ fn selected_or_full_range(track: &Track, selected: &std::collections::HashSet<u6
         let mut lo = i64::MAX;
         let mut hi = i64::MIN;
         for n in &track.notes {
-            if selected.contains(&n.id) {
+            if selected.contains(&n.id) && !is_sil_note(n) {
                 lo = lo.min(n.pos_tick - 60);
                 hi = hi.max(n.pos_tick + n.dur_tick + 60);
             }

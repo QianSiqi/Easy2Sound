@@ -45,11 +45,12 @@ fn main() {
         }
     };
 
-    let target_bin = exe_dir.join(format!("{}.exe", bin_name));
+    let executable = format!("{}{}", bin_name, std::env::consts::EXE_SUFFIX);
+    let target_bin = exe_dir.join(&executable);
     let status = std::process::Command::new(if target_bin.exists() {
         target_bin
     } else {
-        std::path::PathBuf::from(format!("{}.exe", bin_name))
+        std::path::PathBuf::from(executable)
     })
     .args(&sub_args)
     .status();

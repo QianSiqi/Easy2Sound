@@ -311,6 +311,9 @@ pub fn generate_auto_pitch(
             let end_bonus = if !c_next { 1.08 } else { 0.90 };
             let len_pct = (sp.vib_len_pct * (0.86 + 0.22 * dur_factor) * end_bonus).clamp(36.0, 76.0);
             track.notes[i].vibrato = Vibrato {
+                start_pct: 100.0 - len_pct,
+                end_pct: 100.0,
+                frequency_hz: 1000.0 / period_ms,
                 length_pct: len_pct,
                 period_ms,
                 depth_cents: depth,
@@ -319,6 +322,8 @@ pub fn generate_auto_pitch(
                 shift_pct: 0.0,
             };
         } else {
+            track.notes[i].vibrato.start_pct = 100.0;
+            track.notes[i].vibrato.end_pct = 100.0;
             track.notes[i].vibrato.length_pct = 0.0;
         }
 
@@ -461,6 +466,8 @@ pub fn reset_track_pitch(track: &mut Track, only_note_ids: Option<&HashSet<u64>>
             for n in &mut track.notes {
                 n.pitch_points = Note::default_pitch_points();
                 n.snap_first = true;
+                n.vibrato.start_pct = 100.0;
+                n.vibrato.end_pct = 100.0;
                 n.vibrato.length_pct = 0.0;
             }
         }
@@ -478,6 +485,8 @@ pub fn reset_track_pitch(track: &mut Track, only_note_ids: Option<&HashSet<u64>>
                 if sel.contains(&n.id) {
                     n.pitch_points = Note::default_pitch_points();
                     n.snap_first = true;
+                    n.vibrato.start_pct = 100.0;
+                    n.vibrato.end_pct = 100.0;
                     n.vibrato.length_pct = 0.0;
                 }
             }

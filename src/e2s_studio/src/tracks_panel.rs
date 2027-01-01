@@ -642,6 +642,9 @@ impl ArrangementState {
                                 let mut last_px = i32::MIN;
                                 let mut last_py = i32::MIN;
                                 for n in &trk.notes {
+                                    if is_sil_note(n) {
+                                        continue;
+                                    }
                                     let n_mid = n.pos_tick + n.dur_tick / 2;
                                     if n_mid < st0 || (seg_idx + 2 < bounds.len() && n_mid >= st1) {
                                         continue;

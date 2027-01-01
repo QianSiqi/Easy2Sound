@@ -112,11 +112,12 @@ pub fn parse_midi_to_e2s<P: AsRef<Path>>(
 
     let mut project = E2sProject {
         resampler: "ai_default".to_string(),
-        wavtool: "wavtool.exe".to_string(),
+        wavtool: format!("wavtool{}", std::env::consts::EXE_SUFFIX),
         singer: "teto_roma".to_string(),
         phonemer: String::new(),
         tempo: bpm,
         notes: Vec::new(),
+        tracks: Vec::new(),
     };
 
     let mut last_end_tick = 0i32;

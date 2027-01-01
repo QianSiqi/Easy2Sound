@@ -48,6 +48,7 @@ pub struct NoteRenderPlan {
     pub tempo: f32,
 }
 
+#[derive(Clone)]
 pub struct RenderedNoteClip {
     pub pcm: Arc<Vec<f32>>,
     pub stp_ms: f32,
@@ -65,7 +66,10 @@ pub struct RenderedNoteClip {
     pub fade_out_connected: bool,
 }
 
+pub const AUDIO_TRACK_KEY_BIT: u64 = 1 << 63;
+
 pub struct TrackSynthPlan {
+    pub track_key: u64,
     pub plans: Vec<NoteRenderPlan>,
     pub gain: f32,
     pub pan: f32,
@@ -73,6 +77,7 @@ pub struct TrackSynthPlan {
 
 #[derive(Clone)]
 pub struct AudioTrackMixItem {
+    pub track_key: u64,
     pub pcm_stereo: Arc<Vec<f32>>,
     pub offset_ms: f32,
     pub gain: f32,
@@ -125,17 +130,18 @@ pub fn eval_pitch_offset_cents(
     }
 
     let v = &note.vibrato;
-    if v.length_pct > 0.5 && v.depth_cents.abs() > 0.5 && v.period_ms > 20.0 && note_dur_ms > 40.0 {
-        let vib_dur = note_dur_ms * (v.length_pct / 100.0).clamp(0.0, 1.0);
-        let vib_start = note_dur_ms - vib_dur;
-        if t_note_ms >= vib_start && t_note_ms <= note_dur_ms {
+    if v.end_pct > v.start_pct && v.depth_cents.abs() > 0.5 && v.frequency_hz > 0.0 && note_dur_ms > 40.0 {
+        let vib_start = note_dur_ms * (v.start_pct / 100.0).clamp(0.0, 1.0);
+        let vib_end = note_dur_ms * (v.end_pct / 100.0).clamp(0.0, 1.0);
+        let vib_dur = (vib_end - vib_start).max(0.0);
+        if vib_dur > 0.0 && t_note_ms >= vib_start && t_note_ms <= vib_end {
             let local = t_note_ms - vib_start;
             let fade_in_ms = (vib_dur * (v.fade_in_pct / 100.0)).max(1.0);
             let fade_out_ms = (vib_dur * (v.fade_out_pct / 100.0)).max(1.0);
             let env_in = (local / fade_in_ms).clamp(0.0, 1.0);
             let env_out = ((vib_dur - local) / fade_out_ms).clamp(0.0, 1.0);
             let env = env_in.min(env_out);
-            let phase = 2.0 * std::f32::consts::PI * (local / v.period_ms + v.shift_pct / 100.0);
+            let phase = 2.0 * std::f32::consts::PI * (local * v.frequency_hz / 1000.0 + v.shift_pct / 100.0);
             cents += v.depth_cents * env * phase.sin();
         }
     }
@@ -160,7 +166,7 @@ pub fn eval_total_pitch_offset_cents(
 }
 
 fn is_rest_note(note: &Note) -> bool {
-    matches!(note.lyric.trim(), "" | "R" | "r" | "・")
+    crate::project::is_sil_note(note) || matches!(note.lyric.trim(), "" | "R" | "r" | "・")
 }
 
 /// 连续音高曲线评估（相邻连接音符间平滑过渡，边界处数学连续零断层）
@@ -1157,6 +1163,7 @@ pub enum SynthEvent {
         chunk_end_ms: f32,
         req_playhead_ms: f32,
         pcm: Vec<f32>,
+        stems: Vec<(u64, bool, Vec<f32>)>,
         sr: usize,
         channels: u16,
         is_stream_chunk: bool,
@@ -1408,6 +1415,38 @@ impl SynthWorker {
                                     c_start,
                                     c_end,
                                 );
+                                let stems = if req.auto_play && !is_export {
+                                    let mut stems = Vec::with_capacity(chunk_tracks.len() + req.audio_tracks.len());
+                                    for (ti, (clips, _, _)) in chunk_tracks.iter().enumerate() {
+                                        let stem = mix_tracks_stereo_slice(
+                                            &[(clips.clone(), 1.0, 0.0)],
+                                            req.sr,
+                                            c_start,
+                                            c_end,
+                                        );
+                                        if !stem.is_empty() {
+                                            stems.push((req.tracks[ti].track_key, false, stem));
+                                        }
+                                    }
+                                    for item in &req.audio_tracks {
+                                        let mut dry = item.clone();
+                                        dry.gain = 1.0;
+                                        dry.pan = 0.0;
+                                        let stem = mix_tracks_stereo_slice_with_audio(
+                                            &[],
+                                            &[dry],
+                                            req.sr,
+                                            c_start,
+                                            c_end,
+                                        );
+                                        if !stem.is_empty() {
+                                            stems.push((item.track_key, true, stem));
+                                        }
+                                    }
+                                    stems
+                                } else {
+                                    Vec::new()
+                                };
                                 if is_export {
                                     export_pcm.extend_from_slice(&chunk_pcm);
                                 }
@@ -1422,6 +1461,7 @@ impl SynthWorker {
                                     chunk_end_ms: c_end,
                                     req_playhead_ms: req.playhead_ms,
                                     pcm: chunk_pcm,
+                                    stems,
                                     sr: req.sr,
                                     channels: 2,
                                     is_stream_chunk,

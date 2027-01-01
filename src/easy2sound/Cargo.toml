@@ -15,9 +15,6 @@ midly = "0.5"
 encoding_rs = "0.8"
 rayon = "1.10"
 rustfft = "6.2"
-tiny_http = "0.12"
-tao = "0.37"
-wry = "0.57"
 
 [lib]
 name = "easy2sound"
@@ -58,7 +55,3 @@ path = "src/bin/oto2textgrid.rs"
 [[bin]]
 name = "e2s"
 path = "src/bin/e2s.rs"
-
-[[bin]]
-name = "webui"
-path = "src/bin/webui.rs"

@@ -19,8 +19,12 @@ pub struct Note {
     pub vib_hz: String,
     pub vib_hard: String,
     pub velocity: i32,
-    pub flags: String,
-    pub volume: f32,
+    pub flags: String, // legacy input only; writer emits individual expressions instead
+    pub volume: f32, // DYN / note volume
+    pub breath: f32, // BRE / UTAU B flag
+    pub tension: f32, // TEN / moresampler Mt flag
+    pub gender: f32, // GEN / UTAU g flag
+    pub vibrato: String, // VIB v2: start%, end%, frequency_hz, depth_cents, fade_in%, fade_out%, shift%
     pub modulation: f32,
     pub extra: HashMap<String, String>,
 }
@@ -44,6 +48,10 @@ impl Default for Note {
             velocity: 100,
             flags: String::new(),
             volume: 100.0,
+            breath: 0.0,
+            tension: 0.0,
+            gender: 0.0,
+            vibrato: String::new(),
             modulation: 0.0,
             extra: HashMap::new(),
         }
@@ -58,6 +66,38 @@ pub struct E2sProject {
     pub phonemer: String,
     pub tempo: f32,
     pub notes: Vec<Note>,
+    pub tracks: Vec<E2sTrack>,
+}
+
+#[derive(Debug, Clone)]
+pub struct E2sTrack {
+    pub name: String,
+    pub singer: String,
+    pub file: Option<std::path::PathBuf>,
+    pub volume: f32,
+    pub pan: f32,
+    pub offset_ms: f32,
+    pub mute: bool,
+    pub solo: bool,
+    pub segment_cuts: Vec<i64>,
+    pub notes: Vec<Note>,
+}
+
+impl Default for E2sTrack {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            singer: String::new(),
+            file: None,
+            volume: 1.0,
+            pan: 0.0,
+            offset_ms: 0.0,
+            mute: false,
+            solo: false,
+            segment_cuts: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
 }
 
 impl Default for E2sProject {
@@ -69,6 +109,7 @@ impl Default for E2sProject {
             phonemer: String::new(),
             tempo: 120.0,
             notes: Vec::new(),
+            tracks: Vec::new(),
         }
     }
 }
@@ -362,14 +403,43 @@ pub fn generate_pitch_string(
     encode_pitch_curve(&cents)
 }
 
-pub fn parse_e2s_file<P: AsRef<Path>>(path: P) -> std::io::Result<E2sProject> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
+fn legacy_flag_value(flags: &str, keys: &[&str]) -> Option<f32> {
+    for key in keys {
+        let mut from = 0usize;
+        while let Some(rel) = flags[from..].find(key) {
+            let start = from + rel + key.len();
+            let tail = &flags[start..];
+            let len = tail.char_indices().take_while(|(i, c)| {
+                c.is_ascii_digit() || *c == '.' || ((*i == 0) && (*c == '+' || *c == '-'))
+            }).map(|(i, c)| i + c.len_utf8()).last().unwrap_or(0);
+            if len > 0 {
+                if let Ok(value) = tail[..len].parse::<f32>() { return Some(value); }
+            }
+            from = start;
+            if from >= flags.len() { break; }
+        }
+    }
+    None
+}
 
+fn signed_curve(values: &str) -> String {
+    values.split(',').map(|item| match item.trim().parse::<f32>() {
+        Ok(value) if value >= 0.0 => format!("+{}", value),
+        Ok(value) => value.to_string(),
+        Err(_) => item.trim().to_string(),
+    }).collect::<Vec<_>>().join(",")
+}
+
+pub fn parse_e2s_file<P: AsRef<Path>>(path: P) -> std::io::Result<E2sProject> {
+    let file = File::open(path.as_ref())?;
+    let reader = BufReader::new(file);
     let mut project = E2sProject::default();
-    let mut header_done = false;
     let mut current_map: Option<HashMap<String, String>> = None;
-    let mut note_maps = Vec::new();
+    let mut current_track_meta: Option<HashMap<String, String>> = None;
+    let mut current_track_notes = Vec::new();
+    let mut track_blocks: Vec<(HashMap<String, String>, Vec<HashMap<String, String>>)> = Vec::new();
+    let mut legacy_note_maps = Vec::new();
+    let parent = path.as_ref().parent().unwrap_or(Path::new("."));
 
     for line_result in reader.lines() {
         let mut line = line_result?;
@@ -381,110 +451,117 @@ pub fn parse_e2s_file<P: AsRef<Path>>(path: P) -> std::io::Result<E2sProject> {
             continue;
         }
 
-        if !header_done {
-            if line.ends_with(':') {
-                header_done = true;
-                current_map = Some(HashMap::new());
-                continue;
-            }
-            if let Some((k, v)) = line.split_once('=') {
-                let k = k.trim();
-                let v = v.trim();
-                match k {
-                    "resampler" => project.resampler = v.to_string(),
-                    "wavtool" => project.wavtool = v.to_string(),
-                    "singer" => project.singer = v.to_string(),
-                    "phonemer" => project.phonemer = v.to_string(),
-                    "tempo" => {
-                        if let Ok(val) = v.parse::<f32>() {
-                            project.tempo = val;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            continue;
-        }
-
         if line.ends_with(':') {
             if let Some(m) = current_map.take() {
-                note_maps.push(m);
+                if current_track_meta.is_some() {
+                    current_track_notes.push(m);
+                } else {
+                    legacy_note_maps.push(m);
+                }
             }
-            current_map = Some(HashMap::new());
+            if line.to_ascii_lowercase().starts_with("[track") {
+                if let Some(meta) = current_track_meta.take() {
+                    track_blocks.push((meta, std::mem::take(&mut current_track_notes)));
+                }
+                current_track_meta = Some(HashMap::new());
+            } else {
+                current_map = Some(HashMap::new());
+            }
             continue;
         }
 
         if let Some((k, v)) = line.split_once('=') {
             if let Some(ref mut m) = current_map {
                 m.insert(k.trim().to_string(), v.trim().to_string());
+            } else if let Some(ref mut meta) = current_track_meta {
+                meta.insert(k.trim().to_string(), v.trim().to_string());
+            } else {
+                let value = v.trim();
+                match k.trim() {
+                    "resampler" => project.resampler = value.to_string(),
+                    "wavtool" => project.wavtool = value.to_string(),
+                    "singer" => project.singer = value.to_string(),
+                    "phonemer" => project.phonemer = value.to_string(),
+                    "tempo" => project.tempo = value.parse().unwrap_or(project.tempo),
+                    _ => {}
+                }
             }
         }
     }
     if let Some(m) = current_map.take() {
-        note_maps.push(m);
+        if current_track_meta.is_some() {
+            current_track_notes.push(m);
+        } else {
+            legacy_note_maps.push(m);
+        }
+    }
+    if let Some(meta) = current_track_meta.take() {
+        track_blocks.push((meta, current_track_notes));
     }
 
-    for m in note_maps {
-        let mut note = Note::default();
-        if let Some(v) = m.get("pitch") {
-            note.pitch = v.clone();
+    for (meta, note_maps) in track_blocks {
+        let mut track = E2sTrack::default();
+        track.name = meta.get("name").cloned().unwrap_or_default();
+        track.singer = meta.get("singer").cloned().unwrap_or_else(|| project.singer.clone());
+        track.volume = meta.get("volume").and_then(|v| v.parse().ok()).unwrap_or(1.0);
+        track.pan = meta.get("pan").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0).clamp(-1.0, 1.0);
+        track.offset_ms = meta.get("offset_ms").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+        track.mute = meta.get("mute").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+        track.solo = meta.get("solo").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+        track.segment_cuts = meta.get("segment_cuts")
+            .map(|v| v.split(',').filter_map(|item| item.trim().parse().ok()).collect())
+            .unwrap_or_default();
+        if let Some(file) = meta.get("file") {
+            let path = std::path::PathBuf::from(file);
+            track.file = Some(if path.is_absolute() { path } else { parent.join(path) });
         }
-        if let Some(v) = m.get("NoteNum").or_else(|| m.get("note_num")) {
-            note.note_num = v.parse().ok();
-        }
-        if let Some(v) = m.get("length") {
-            note.length = v.parse().unwrap_or(480);
-        }
-        if let Some(v) = m.get("tempo") {
-            note.tempo = v.parse().ok();
-        }
-        if let Some(v) = m.get("lyric") {
-            note.lyric = v.clone();
-        }
-        if let Some(v) = m.get("phoneme") {
-            note.phoneme = v.clone();
-        }
-        if note.phoneme.is_empty() {
-            note.phoneme = note.lyric.clone();
-        }
-        if let Some(v) = m.get("pt_x") {
-            note.pt_x = v.clone();
-        }
-        if let Some(v) = m.get("pt_y") {
-            note.pt_y = v.clone();
-        }
-        if let Some(v) = m.get("pitch_string") {
-            note.pitch_string = v.clone();
-        }
-        if let Some(v) = m.get("vib_start") {
-            note.vib_start = v.clone();
-        }
-        if let Some(v) = m.get("vib_end") {
-            note.vib_end = v.clone();
-        }
-        if let Some(v) = m.get("vib_hz") {
-            note.vib_hz = v.clone();
-        }
-        if let Some(v) = m.get("vib_hard") {
-            note.vib_hard = v.clone();
-        }
-        if let Some(v) = m.get("velocity") {
-            note.velocity = v.parse().unwrap_or(100);
-        }
-        if let Some(v) = m.get("flags") {
-            note.flags = v.clone();
-        }
-        if let Some(v) = m.get("volume") {
-            note.volume = v.parse().unwrap_or(100.0);
-        }
-        if let Some(v) = m.get("modulation") {
-            note.modulation = v.parse().unwrap_or(0.0);
-        }
-        note.extra = m;
-        project.notes.push(note);
+        track.notes = note_maps.into_iter().map(parse_note_map).collect();
+        project.tracks.push(track);
     }
+    project.notes = if project.tracks.is_empty() {
+        legacy_note_maps.into_iter().map(parse_note_map).collect()
+    } else {
+        project.tracks.iter().find(|track| track.file.is_none())
+            .map(|track| track.notes.clone()).unwrap_or_default()
+    };
 
     Ok(project)
+}
+
+fn parse_note_map(m: HashMap<String, String>) -> Note {
+    let mut note = Note::default();
+    if let Some(v) = m.get("pitch") { note.pitch = v.clone(); }
+    if let Some(v) = m.get("NoteNum").or_else(|| m.get("note_num")) { note.note_num = v.parse().ok(); }
+    if let Some(v) = m.get("length") { note.length = v.parse().unwrap_or(480); }
+    if let Some(v) = m.get("tempo") { note.tempo = v.parse().ok(); }
+    if let Some(v) = m.get("lyric") { note.lyric = v.clone(); }
+    if let Some(v) = m.get("phoneme") { note.phoneme = v.clone(); }
+    if note.phoneme.is_empty() { note.phoneme = note.lyric.clone(); }
+    if let Some(v) = m.get("pt_x") { note.pt_x = v.clone(); }
+    if let Some(v) = m.get("pt_y") { note.pt_y = v.clone(); }
+    if let Some(v) = m.get("pitch_string") { note.pitch_string = v.clone(); }
+    if let Some(v) = m.get("vib_start") { note.vib_start = v.clone(); }
+    if let Some(v) = m.get("vib_end") { note.vib_end = v.clone(); }
+    if let Some(v) = m.get("vib_hz") { note.vib_hz = v.clone(); }
+    if let Some(v) = m.get("vib_hard") { note.vib_hard = v.clone(); }
+    if let Some(v) = m.get("VEL").or_else(|| m.get("velocity")) { note.velocity = v.parse().unwrap_or(100); }
+    if let Some(v) = m.get("flags") { note.flags = v.clone(); }
+    if let Some(v) = m.get("DYN").or_else(|| m.get("volume")) { note.volume = v.parse().unwrap_or(100.0); }
+    note.breath = m.get("BRE").or_else(|| m.get("breath"))
+        .and_then(|v| v.parse().ok()).or_else(|| legacy_flag_value(&note.flags, &["B", "b"]))
+        .unwrap_or(0.0).clamp(0.0, 100.0);
+    note.tension = m.get("TEN").or_else(|| m.get("tension"))
+        .and_then(|v| v.parse().ok()).or_else(|| legacy_flag_value(&note.flags, &["Mt"]))
+        .unwrap_or(0.0).clamp(-100.0, 100.0);
+    note.gender = m.get("GEN").or_else(|| m.get("gender"))
+        .and_then(|v| v.parse().ok()).or_else(|| legacy_flag_value(&note.flags, &["g"]))
+        .unwrap_or(0.0).clamp(-100.0, 100.0);
+    if let Some(v) = m.get("VIB").or_else(|| m.get("VBR")).or_else(|| m.get("vibrato")) {
+        note.vibrato = v.clone();
+    }
+    if let Some(v) = m.get("modulation") { note.modulation = v.parse().unwrap_or(0.0); }
+    note.extra = m;
+    note
 }
 
 pub fn write_e2s_file<P: AsRef<Path>>(path: P, project: &E2sProject) -> std::io::Result<()> {
@@ -497,54 +574,60 @@ pub fn write_e2s_file<P: AsRef<Path>>(path: P, project: &E2sProject) -> std::io:
     }
     writeln!(file, "tempo={}", project.tempo)?;
 
-    for (i, note) in project.notes.iter().enumerate() {
-        writeln!(file, "\n[#{:04}]:", i)?;
-        let num = note.note_num.unwrap_or_else(|| note_name_to_midi(&note.pitch));
-        writeln!(file, "pitch={}", note.pitch)?;
-        writeln!(file, "NoteNum={}", num)?;
-        writeln!(file, "length={}", note.length)?;
-        if let Some(t) = note.tempo {
-            writeln!(file, "tempo={}", t)?;
+    if !project.tracks.is_empty() {
+        for (track_idx, track) in project.tracks.iter().enumerate() {
+            writeln!(file, "\n[track:{track_idx:04}]:")?;
+            writeln!(file, "name={}", track.name)?;
+            writeln!(file, "volume={:.6}", track.volume)?;
+            writeln!(file, "pan={:+.4}", track.pan.clamp(-1.0, 1.0))?;
+            writeln!(file, "mute={}", track.mute)?;
+            writeln!(file, "solo={}", track.solo)?;
+            if !track.segment_cuts.is_empty() {
+                let cuts = track.segment_cuts.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+                writeln!(file, "segment_cuts={cuts}")?;
+            }
+            if let Some(audio_file) = &track.file {
+                writeln!(file, "type=audio")?;
+                writeln!(file, "file={}", audio_file.display())?;
+                writeln!(file, "offset_ms={:.3}", track.offset_ms)?;
+                continue;
+            }
+            writeln!(file, "type=voice")?;
+            writeln!(file, "singer={}", if track.singer.is_empty() { &project.singer } else { &track.singer })?;
+            for (note_idx, note) in track.notes.iter().enumerate() {
+                write_note(&mut file, note_idx, note)?;
+            }
         }
-        if !note.lyric.is_empty() {
-            writeln!(file, "lyric={}", note.lyric)?;
-        }
-        if !note.phoneme.is_empty() {
-            writeln!(file, "phoneme={}", note.phoneme)?;
-        }
-        if !note.pt_x.is_empty() {
-            writeln!(file, "pt_x={}", note.pt_x)?;
-        }
-        if !note.pt_y.is_empty() {
-            writeln!(file, "pt_y={}", note.pt_y)?;
-        }
-        if !note.pitch_string.is_empty() {
-            writeln!(file, "pitch_string={}", note.pitch_string)?;
-        }
-        if !note.vib_start.is_empty() {
-            writeln!(file, "vib_start={}", note.vib_start)?;
-        }
-        if !note.vib_end.is_empty() {
-            writeln!(file, "vib_end={}", note.vib_end)?;
-        }
-        if !note.vib_hz.is_empty() {
-            writeln!(file, "vib_hz={}", note.vib_hz)?;
-        }
-        if !note.vib_hard.is_empty() {
-            writeln!(file, "vib_hard={}", note.vib_hard)?;
-        }
-        if note.velocity != 100 {
-            writeln!(file, "velocity={}", note.velocity)?;
-        }
-        if !note.flags.is_empty() {
-            writeln!(file, "flags={}", note.flags)?;
-        }
-        if (note.volume - 100.0).abs() > 0.001 {
-            writeln!(file, "volume={}", note.volume)?;
-        }
-        if note.modulation.abs() > 0.001 {
-            writeln!(file, "modulation={}", note.modulation)?;
-        }
+        return Ok(());
     }
+
+    for (i, note) in project.notes.iter().enumerate() {
+        write_note(&mut file, i, note)?;
+    }
+    Ok(())
+}
+
+fn write_note(file: &mut File, i: usize, note: &Note) -> std::io::Result<()> {
+    writeln!(file, "\n[#{:04}]:", i)?;
+    let num = note.note_num.unwrap_or_else(|| note_name_to_midi(&note.pitch));
+    writeln!(file, "pitch={}", note.pitch)?;
+    writeln!(file, "NoteNum={}", num)?;
+    writeln!(file, "length={}", note.length)?;
+    if let Some(t) = note.tempo { writeln!(file, "tempo={}", t)?; }
+    if !note.lyric.is_empty() { writeln!(file, "lyric={}", note.lyric)?; }
+    if !note.phoneme.is_empty() { writeln!(file, "phoneme={}", note.phoneme)?; }
+    if !note.pt_x.is_empty() { writeln!(file, "pt_x={}", note.pt_x)?; }
+    if !note.pt_y.is_empty() { writeln!(file, "pt_y={}", signed_curve(&note.pt_y))?; }
+    if !note.pitch_string.is_empty() { writeln!(file, "pitch_string={}", note.pitch_string)?; }
+    if !note.vib_start.is_empty() { writeln!(file, "vib_start={}", note.vib_start)?; }
+    if !note.vib_end.is_empty() { writeln!(file, "vib_end={}", note.vib_end)?; }
+    if !note.vib_hz.is_empty() { writeln!(file, "vib_hz={}", note.vib_hz)?; }
+    if !note.vib_hard.is_empty() { writeln!(file, "vib_hard={}", note.vib_hard)?; }
+    writeln!(file, "DYN={:.1}", note.volume)?;
+    writeln!(file, "BRE={:.1}", note.breath)?;
+    writeln!(file, "TEN={:+.1}", note.tension)?;
+    writeln!(file, "GEN={:+.1}", note.gender)?;
+    writeln!(file, "VEL={}", note.velocity)?;
+    if !note.vibrato.is_empty() { writeln!(file, "VIB={}", note.vibrato)?; }
     Ok(())
 }

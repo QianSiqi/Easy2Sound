@@ -173,6 +173,8 @@ pub fn default_voicebank_dirs() -> Vec<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(d) = exe.parent() {
             let candidates = [
+                d.join("Singers-utau"),
+                d.join("..").join("Singers-utau"),
                 d.join("singers"),
                 d.join("..").join("singers"),
                 d.join("..").join("..").join("singers"),

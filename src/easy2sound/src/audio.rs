@@ -42,6 +42,15 @@ pub fn save_wav_16<P: AsRef<Path>>(path: P, samples: &[f32], sample_rate: u32) -
     Ok(())
 }
 
+pub fn save_wav_stereo_16<P: AsRef<Path>>(path: P, samples: &[[f32; 2]], sample_rate: u32) -> Result<(), hound::Error> {
+    if let Some(parent) = path.as_ref().parent() { let _ = std::fs::create_dir_all(parent); }
+    let spec = WavSpec { channels: 2, sample_rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut writer = WavWriter::create(path, spec)?;
+    for frame in samples { for &s in frame { writer.write_sample((s.clamp(-1.0, 1.0) * 32767.0).round() as i16)?; } }
+    writer.finalize()?;
+    Ok(())
+}
+
 pub fn load_wav_mono<P: AsRef<Path>>(path: P) -> Result<(Vec<f32>, u32), hound::Error> {
     let mut reader = hound::WavReader::open(path)?;
     let spec = reader.spec();

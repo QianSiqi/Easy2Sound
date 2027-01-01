@@ -1,22 +1,21 @@
 // 60fps 精绘钢琴窗组件（拟真内嵌黑白键、分层质感音符块、光晕金色音高曲线、无破损图标）
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Key, Pos2, Rect, Sense, Stroke,
-    StrokeKind, Vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Key, Pos2, Rect, RichText, Sense,
+    Stroke, StrokeKind, Vec2,
 };
 
 use crate::i18n::{tr, Lang};
-use crate::project::{midi_to_name, ms_to_tick, tick_to_ms, Note, Project, Track, PITCH_GRID_TICKS};
-use crate::synth::{
-    base_abs_pitch_cents_at_tick, eval_connected_base_pitch_cents, eval_connected_total_pitch_cents,
-};
+use crate::project::{is_sil_note, midi_to_name, ms_to_tick, tick_to_ms, Note, Project, Track, PITCH_GRID_TICKS};
+use crate::synth::{base_abs_pitch_cents_at_tick, eval_connected_base_pitch_cents};
 
 const MIN_MIDI: i32 = 36; // C2
 const MAX_MIDI: i32 = 84; // C6
 const NUM_KEYS: i32 = MAX_MIDI - MIN_MIDI + 1;
 pub const KEYBOARD_W: f32 = 64.0;
 const RULER_H: f32 = 30.0;
+const H_SCROLL_H: f32 = 12.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FollowMode {
@@ -74,6 +73,7 @@ pub enum ToolMode {
     Select,
     Pencil,
     PitchDraw,
+    Split,
 }
 
 #[derive(Clone, Copy)]
@@ -101,6 +101,9 @@ enum DragKind {
         snapshot_pushed: bool,
     },
     Scrub,
+    PianoKey {
+        midi: i32,
+    },
     PitchPaint {
         last_tick: i64,
         last_abs_midi: f32,
@@ -109,6 +112,17 @@ enum DragKind {
     PitchErase {
         last_tick: i64,
         snapshot_pushed: bool,
+    },
+    BoxSelect {
+        start: Pos2,
+        cur: Pos2,
+        additive: bool,
+    },
+    HScroll {
+        start_x: f32,
+        orig_scroll_x: f32,
+        thumb_travel: f32,
+        max_scroll_x: f32,
     },
 }
 
@@ -126,6 +140,11 @@ pub struct PianoRollState {
     pub show_wave_overlay: bool,
     pub selected: HashSet<u64>,
     drag: Option<DragKind>,
+    box_base_selected: HashSet<u64>,
+    clipboard: Vec<Note>,
+    context_menu_pos: Option<Pos2>,
+    context_menu_on_note: bool,
+    context_menu_rect: Rect,
     snap_guide_tick: Option<i64>,
     editing_note_id: Option<u64>,
     editing_text: String,
@@ -150,6 +169,11 @@ impl Default for PianoRollState {
             show_wave_overlay: true,
             selected: HashSet::new(),
             drag: None,
+            box_base_selected: HashSet::new(),
+            clipboard: Vec::new(),
+            context_menu_pos: None,
+            context_menu_on_note: false,
+            context_menu_rect: Rect::NOTHING,
             snap_guide_tick: None,
             editing_note_id: None,
             editing_text: String::new(),
@@ -184,7 +208,7 @@ pub fn snap_tick_magnetic(
     // 1. Magnetic snap to adjacent note start/end edges
     let mut best_edge: Option<(i64, i64)> = None; // (dist, edge_tick)
     for n in notes {
-        if exclude_ids.contains(&n.id) {
+        if exclude_ids.contains(&n.id) || is_sil_note(n) {
             continue;
         }
         let s = n.pos_tick.max(0);
@@ -213,8 +237,11 @@ pub struct PianoRollOutput {
     pub edited: bool,
     pub push_undo: bool,
     pub preview_midi: Option<i32>,
+    pub hold_pitch: Option<i32>,
+    pub release_pitch: bool,
     pub scrub_ms: Option<f32>,
     pub double_click_play: bool,
+    pub play_selected: bool,
     pub user_scrolled_h: bool,
 }
 
@@ -240,6 +267,123 @@ impl PianoRollState {
 
     pub fn is_editing_lyric(&self) -> bool {
         self.editing_note_id.is_some()
+    }
+
+    pub fn is_context_menu_open(&self) -> bool {
+        self.context_menu_pos.is_some()
+    }
+
+    pub fn has_clipboard(&self) -> bool {
+        !self.clipboard.is_empty()
+    }
+
+    pub fn select_all(&mut self, project: &Project) {
+        self.selected = project.active_track().notes.iter().map(|n| n.id).collect();
+    }
+
+    pub fn copy_selected(&mut self, project: &Project) -> usize {
+        let mut items: Vec<Note> = project
+            .active_track()
+            .notes
+            .iter()
+            .filter(|n| self.selected.contains(&n.id))
+            .cloned()
+            .collect();
+        if items.is_empty() {
+            return 0;
+        }
+        let min_tick = items.iter().map(|n| n.pos_tick).min().unwrap_or(0);
+        for n in &mut items {
+            n.pos_tick = n.pos_tick.saturating_sub(min_tick);
+        }
+        let cnt = items.len();
+        self.clipboard = items;
+        cnt
+    }
+
+    pub fn cut_selected(&mut self, project: &mut Project) -> usize {
+        let cnt = self.copy_selected(project);
+        if cnt == 0 {
+            return 0;
+        }
+        let sel = &self.selected;
+        project.active_track_mut().notes.retain(|n| !sel.contains(&n.id));
+        self.selected.clear();
+        cnt
+    }
+
+    pub fn paste_at_tick(&mut self, project: &mut Project, target_tick: i64) -> usize {
+        if self.clipboard.is_empty() {
+            return 0;
+        }
+        let base = target_tick.max(0);
+        let cloned = self.clipboard.clone();
+        self.selected.clear();
+        for mut n in cloned {
+            let id = project.alloc_note_id();
+            n.id = id;
+            n.pos_tick = n.pos_tick.saturating_add(base).max(0);
+            project.active_track_mut().notes.push(n);
+            self.selected.insert(id);
+        }
+        project.sort_active_notes();
+        self.selected.len()
+    }
+
+    pub fn duplicate_selected(&mut self, project: &mut Project) -> usize {
+        let mut items: Vec<Note> = project
+            .active_track()
+            .notes
+            .iter()
+            .filter(|n| self.selected.contains(&n.id))
+            .cloned()
+            .collect();
+        if items.is_empty() {
+            return 0;
+        }
+        let min_tick = items.iter().map(|n| n.pos_tick).min().unwrap_or(0);
+        let max_end = items.iter().map(|n| n.pos_tick + n.dur_tick).max().unwrap_or(min_tick);
+        let shift = (max_end - min_tick).max(self.snap_ticks(project.resolution).max(120));
+        self.selected.clear();
+        for n in &mut items {
+            let id = project.alloc_note_id();
+            n.id = id;
+            n.pos_tick = n.pos_tick.saturating_add(shift).max(0);
+            self.selected.insert(id);
+        }
+        project.active_track_mut().notes.extend(items);
+        project.sort_active_notes();
+        self.selected.len()
+    }
+
+    pub fn split_selected(&mut self, project: &mut Project) -> usize {
+        let mut new_notes: Vec<Note> = Vec::new();
+        let mut split_cnt = 0usize;
+        let sel = self.selected.clone();
+        for n in &mut project.active_track_mut().notes {
+            if sel.contains(&n.id) && n.dur_tick >= 60 {
+                let first_dur = n.dur_tick / 2;
+                let second_dur = n.dur_tick - first_dur;
+                let second_pos = n.pos_tick + first_dur;
+                n.dur_tick = first_dur;
+                let mut right = n.clone();
+                right.pos_tick = second_pos;
+                right.dur_tick = second_dur;
+                right.lyric = "-".into();
+                new_notes.push(right);
+                split_cnt += 1;
+            }
+        }
+        if split_cnt > 0 {
+            for mut rn in new_notes {
+                let id = project.alloc_note_id();
+                rn.id = id;
+                project.active_track_mut().notes.push(rn);
+                self.selected.insert(id);
+            }
+            project.sort_active_notes();
+        }
+        split_cnt
     }
 
     fn start_inline_edit(&mut self, note_id: u64, lyric: &str) {
@@ -268,7 +412,7 @@ impl PianoRollState {
         ui: &mut egui::Ui,
         project: &mut Project,
         playhead_ms: f32,
-        resolved_aliases: &[(u64, String, bool)],
+        resolved_aliases: &HashMap<u64, (String, bool)>,
         track_color: Color32,
         ghost_notes: &[(i64, i64, i32, Color32)],
         wave_overlay: Option<(&[f32], f32, f32)>,
@@ -279,39 +423,56 @@ impl PianoRollState {
             edited: false,
             push_undo: false,
             preview_midi: None,
+            hold_pitch: None,
+            release_pitch: false,
             scrub_ms: None,
             double_click_play: false,
+            play_selected: false,
             user_scrolled_h: false,
         };
 
         let now = ui.input(|i| i.time);
-        if let Some((_, t0)) = self.active_key_midi {
-            if now - t0 > 0.25 {
-                self.active_key_midi = None;
+        if !matches!(self.drag, Some(DragKind::PianoKey { .. })) {
+            if let Some((_, t0)) = self.active_key_midi {
+                if now - t0 > 0.25 {
+                    self.active_key_midi = None;
+                }
             }
         }
 
         let total_rect = ui.available_rect_before_wrap();
         let (resp, painter) = ui.allocate_painter(total_rect.size(), Sense::click_and_drag());
+        let canvas_bottom = (total_rect.bottom() - H_SCROLL_H).max(total_rect.top() + RULER_H + 40.0);
         let canvas_rect = Rect::from_min_max(
             Pos2::new(total_rect.left() + KEYBOARD_W, total_rect.top() + RULER_H),
-            total_rect.max,
+            Pos2::new(total_rect.right(), canvas_bottom),
         );
         self.last_canvas_w = canvas_rect.width().max(160.0);
         self.last_canvas_rect = canvas_rect;
         let blocked = self.blocked_rects.clone();
-        let is_blocked = move |p: Pos2| blocked.iter().any(|r| r.contains(p));
+        let ctx_rect = self.context_menu_rect;
+        let is_blocked = move |p: Pos2| {
+            blocked.iter().any(|r| r.contains(p)) || (ctx_rect.is_positive() && ctx_rect.contains(p))
+        };
         let ruler_rect = Rect::from_min_max(
             Pos2::new(total_rect.left() + KEYBOARD_W, total_rect.top()),
             Pos2::new(total_rect.right(), total_rect.top() + RULER_H),
         );
         let kb_rect = Rect::from_min_max(
             Pos2::new(total_rect.left(), total_rect.top() + RULER_H),
-            Pos2::new(total_rect.left() + KEYBOARD_W, total_rect.bottom()),
+            Pos2::new(total_rect.left() + KEYBOARD_W, canvas_bottom),
         );
         let corner_rect = Rect::from_min_max(
             total_rect.min,
             Pos2::new(total_rect.left() + KEYBOARD_W, total_rect.top() + RULER_H),
+        );
+        let hscroll_corner = Rect::from_min_max(
+            Pos2::new(total_rect.left(), canvas_bottom),
+            Pos2::new(total_rect.left() + KEYBOARD_W, total_rect.bottom()),
+        );
+        let hscroll_rect = Rect::from_min_max(
+            Pos2::new(total_rect.left() + KEYBOARD_W, canvas_bottom),
+            total_rect.max,
         );
 
         let max_scroll_y = (NUM_KEYS as f32 * self.row_h - canvas_rect.height()).max(0.0);
@@ -355,16 +516,44 @@ impl PianoRollState {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         }
 
-        // 工具切换与删除快捷键（仅在非行内编辑时）
+        // 工具切换、选择、剪贴板与删除快捷键（仅在非行内编辑时）
         if self.editing_note_id.is_none() && !ui.ctx().wants_keyboard_input() {
-            let no_ctrl = !ui.input(|i| i.modifiers.ctrl);
-            if no_ctrl {
+            let ctrl = ui.input(|i| i.modifiers.ctrl);
+            if ctrl {
+                if ui.input(|i| i.key_pressed(Key::A)) {
+                    self.select_all(project);
+                } else if ui.input(|i| i.key_pressed(Key::C)) {
+                    self.copy_selected(project);
+                } else if ui.input(|i| i.key_pressed(Key::X)) && !self.selected.is_empty() {
+                    out.push_undo = true;
+                    self.cut_selected(project);
+                    out.edited = true;
+                } else if ui.input(|i| i.key_pressed(Key::V)) && !self.clipboard.is_empty() {
+                    let t_tick = ms_to_tick(playhead_ms, project.bpm.max(20.0), project.resolution).max(0);
+                    out.push_undo = true;
+                    self.paste_at_tick(project, t_tick);
+                    out.edited = true;
+                } else if ui.input(|i| i.key_pressed(Key::D)) && !self.selected.is_empty() {
+                    out.push_undo = true;
+                    self.duplicate_selected(project);
+                    out.edited = true;
+                }
+            } else {
                 if ui.input(|i| i.key_pressed(Key::Num1) || i.key_pressed(Key::V)) {
                     self.tool = ToolMode::Select;
                 } else if ui.input(|i| i.key_pressed(Key::Num2) || i.key_pressed(Key::B)) {
                     self.tool = ToolMode::Pencil;
                 } else if ui.input(|i| i.key_pressed(Key::Num3) || i.key_pressed(Key::P)) {
                     self.tool = ToolMode::PitchDraw;
+                } else if ui.input(|i| i.key_pressed(Key::Num4) || i.key_pressed(Key::S)) {
+                    self.tool = ToolMode::Split;
+                } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    if self.context_menu_pos.is_some() {
+                        self.context_menu_pos = None;
+                        self.context_menu_rect = Rect::NOTHING;
+                    } else {
+                        self.selected.clear();
+                    }
                 }
             }
             if ui.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
@@ -548,7 +737,7 @@ impl PianoRollState {
                     let is_rest_fn = |note: &Note| matches!(note.lyric.trim(), "" | "R" | "r" | "・");
 
                     for note in &project.active_track().notes {
-                        if is_rest_fn(note) {
+                        if is_rest_fn(note) || is_sil_note(note) {
                             continue;
                         }
                         let x0 = tick_to_x(note.pos_tick);
@@ -578,7 +767,7 @@ impl PianoRollState {
                         );
                         let note_w = (x1 - x0).max(1.0);
                         let note_dur_ms = (n_end_ms - n_start_ms).max(1.0);
-                        let step_px = 1.5_f32;
+                        let step_px = 2.2_f32;
                         let mut x = vx0;
                         while x < vx1 {
                             let u0 = ((x - x0) / note_w).clamp(0.0, 1.0);
@@ -602,7 +791,7 @@ impl PianoRollState {
                                 };
                                 cp.line_segment(
                                     [Pos2::new(x + 0.5, mid_y - h), Pos2::new(x + 0.5, mid_y + h)],
-                                    Stroke::new(1.5_f32, col),
+                                    Stroke::new(1.6_f32, col),
                                 );
                             }
                             x += step_px;
@@ -612,20 +801,15 @@ impl PianoRollState {
             }
         }
 
-        // ── 分层质感音符块 ──
-        let alias_lookup = |id: u64| -> (&str, bool) {
-            for (nid, al, ok) in resolved_aliases {
-                if *nid == id {
-                    return (al.as_str(), *ok);
-                }
-            }
-            ("", true)
-        };
-
+        // ── 分层质感音符块（O(1) 哈希表查别名 + 悬停位置提升到循环外） ──
+        let cur_hover_pos = ui.input(|i| i.pointer.hover_pos());
         let notes_ref = &project.active_track().notes;
         let pitch_draw_active = self.tool == ToolMode::PitchDraw;
         let mut note_rects: Vec<(u64, Rect)> = Vec::new();
         for note in notes_ref {
+            if is_sil_note(note) {
+                continue;
+            }
             let x0 = tick_to_x(note.pos_tick);
             let x1 = tick_to_x(note.pos_tick + note.dur_tick);
             let y0 = midi_to_y(note.tone) + 1.5;
@@ -637,7 +821,10 @@ impl PianoRollState {
             note_rects.push((note.id, r));
 
             let is_sel = self.selected.contains(&note.id);
-            let (alias_txt, matched_ok) = alias_lookup(note.id);
+            let (_alias_txt, matched_ok) = resolved_aliases
+                .get(&note.id)
+                .map(|(al, ok)| (al.as_str(), *ok))
+                .unwrap_or(("", true));
 
             let (mut fill_body, border_col) = if is_sel {
                 (Color32::from_rgb(82, 138, 152), Color32::from_rgb(205, 220, 226))
@@ -670,7 +857,7 @@ impl PianoRollState {
             );
 
             // Edge resize handles on selected or hovered notes (left & right edges)
-            let is_hov = ui.input(|i| i.pointer.hover_pos()).is_some_and(|hp| r.contains(hp));
+            let is_hov = cur_hover_pos.is_some_and(|hp| r.contains(hp));
             if r.width() > 20.0 && (is_sel || is_hov) && !pitch_draw_active {
                 let hc = Color32::from_white_alpha(if is_sel { 150 } else { 105 });
                 cp.line_segment(
@@ -692,21 +879,20 @@ impl PianoRollState {
                     FontId::proportional(12.5),
                     Color32::from_rgb(248, 250, 252),
                 );
-                let lyric_w = galley.size().x;
                 clipped.galley(
                     Pos2::new(r.left() + 6.0, r.center().y - galley.size().y * 0.5),
                     galley,
                     Color32::from_rgb(248, 250, 252),
                 );
-                if r.width() > lyric_w + 56.0 && !alias_txt.is_empty() && alias_txt != note.lyric {
-                    clipped.text(
-                        Pos2::new(r.left() + 12.0 + lyric_w, r.center().y),
-                        Align2::LEFT_CENTER,
-                        alias_txt,
-                        FontId::proportional(10.5),
-                        Color32::from_white_alpha(155),
-                    );
-                }
+            }
+            if !note.phoneme.trim().is_empty() {
+                cp.text(
+                    Pos2::new(r.left() + 4.0, r.top() - 2.0),
+                    Align2::LEFT_BOTTOM,
+                    note.phoneme.trim(),
+                    FontId::proportional(10.0),
+                    Color32::from_rgb(186, 201, 216),
+                );
             }
         }
 
@@ -718,7 +904,7 @@ impl PianoRollState {
         let edited_stroke = Stroke::new(2.0_f32, Color32::from_rgb(230, 166, 78));
         let base_ref_stroke = Stroke::new(1.0_f32, Color32::from_white_alpha(58));
 
-        let is_rest_note = |n: &Note| matches!(n.lyric.trim(), "" | "R" | "r" | "・");
+        let is_rest_note = |n: &Note| is_sil_note(n) || matches!(n.lyric.trim(), "" | "R" | "r" | "・");
         let mut phrase_base: Vec<Pos2> = Vec::new();
         let mut phrase_total: Vec<Pos2> = Vec::new();
         let mut phrase_has_dev = false;
@@ -729,22 +915,26 @@ impl PianoRollState {
                             has_dev: &mut bool| {
             if total_pts.len() >= 2 {
                 if *has_dev {
-                    cp.add(egui::Shape::line(base_pts.clone(), base_ref_stroke));
+                    cp.add(egui::Shape::line(std::mem::take(base_pts), base_ref_stroke));
                     cp.add(egui::Shape::line(total_pts.clone(), edited_halo));
-                    cp.add(egui::Shape::line(total_pts.clone(), edited_stroke));
+                    cp.add(egui::Shape::line(std::mem::take(total_pts), edited_stroke));
                 } else {
                     cp.add(egui::Shape::line(total_pts.clone(), halo_stroke));
-                    cp.add(egui::Shape::line(total_pts.clone(), pitch_stroke));
+                    cp.add(egui::Shape::line(std::mem::take(total_pts), pitch_stroke));
+                    base_pts.clear();
                 }
+            } else {
+                base_pts.clear();
+                total_pts.clear();
             }
-            base_pts.clear();
-            total_pts.clear();
             *has_dev = false;
         };
 
+        let has_pitch_curve = !track_ref.pitch_curve.is_empty();
+        let ms_to_tick_scale = bpm * res / 60000.0;
         let pre_tick_cap = ms_to_tick(120.0, bpm, project.resolution).max(0);
         for (idx, note) in notes_ref.iter().enumerate() {
-            if is_rest_note(note) {
+            if is_rest_note(note) || is_sil_note(note) {
                 flush_phrase(&cp, &mut phrase_base, &mut phrase_total, &mut phrase_has_dev);
                 continue;
             }
@@ -767,7 +957,7 @@ impl PianoRollState {
             }
 
             let note_dur_ms = tick_to_ms(note.dur_tick, bpm, project.resolution).max(20.0);
-            let lead_tick = if !conn_prev {
+            let lead_tick = if has_pitch_curve && !conn_prev {
                 let avail_pre = if idx > 0 {
                     (note.pos_tick - (notes_ref[idx - 1].pos_tick + notes_ref[idx - 1].dur_tick))
                         .clamp(0, pre_tick_cap)
@@ -795,14 +985,21 @@ impl PianoRollState {
                     continue;
                 }
                 let base_c = eval_connected_base_pitch_cents(notes_ref, idx, t_ms, bpm, project.resolution);
-                let total_c = eval_connected_total_pitch_cents(track_ref, idx, t_ms, bpm, project.resolution);
-                if (total_c - base_c).abs() > 1.5 {
+                let total_c = if has_pitch_curve {
+                    let abs_tick = note.pos_tick as f32 + t_ms * ms_to_tick_scale;
+                    let dev = track_ref.eval_pitch_dev_cents(abs_tick);
+                    (base_c + dev).clamp(-2048.0, 2047.0)
+                } else {
+                    base_c
+                };
+                if has_pitch_curve && (total_c - base_c).abs() > 1.5 {
                     phrase_has_dev = true;
                 }
-                let by = midi_to_y(note.tone) + rh * 0.5 - (base_c / 100.0) * rh;
-                let ty = midi_to_y(note.tone) + rh * 0.5 - (total_c / 100.0) * rh;
-                phrase_base.push(Pos2::new(px, by));
-                phrase_total.push(Pos2::new(px, ty));
+                let y_center = midi_to_y(note.tone) + rh * 0.5;
+                if has_pitch_curve {
+                    phrase_base.push(Pos2::new(px, y_center - (base_c / 100.0) * rh));
+                }
+                phrase_total.push(Pos2::new(px, y_center - (total_c / 100.0) * rh));
             }
 
             if conn_next {
@@ -817,14 +1014,20 @@ impl PianoRollState {
                         let t_rel_next = tick_to_ms((tick_g - next_note.pos_tick as f32).round() as i64, bpm, project.resolution);
                         let gx = canvas_rect.left() + (tick_g / res) * ppb - sx;
                         let base_c = eval_connected_base_pitch_cents(notes_ref, idx + 1, t_rel_next, bpm, project.resolution);
-                        let total_c = eval_connected_total_pitch_cents(track_ref, idx + 1, t_rel_next, bpm, project.resolution);
-                        if (total_c - base_c).abs() > 1.5 {
+                        let total_c = if has_pitch_curve {
+                            let dev = track_ref.eval_pitch_dev_cents(tick_g);
+                            (base_c + dev).clamp(-2048.0, 2047.0)
+                        } else {
+                            base_c
+                        };
+                        if has_pitch_curve && (total_c - base_c).abs() > 1.5 {
                             phrase_has_dev = true;
                         }
-                        let by = midi_to_y(next_note.tone) + rh * 0.5 - (base_c / 100.0) * rh;
-                        let ty = midi_to_y(next_note.tone) + rh * 0.5 - (total_c / 100.0) * rh;
-                        phrase_base.push(Pos2::new(gx, by));
-                        phrase_total.push(Pos2::new(gx, ty));
+                        let y_center = midi_to_y(next_note.tone) + rh * 0.5;
+                        if has_pitch_curve {
+                            phrase_base.push(Pos2::new(gx, y_center - (base_c / 100.0) * rh));
+                        }
+                        phrase_total.push(Pos2::new(gx, y_center - (total_c / 100.0) * rh));
                     }
                 }
             } else {
@@ -998,11 +1201,70 @@ impl PianoRollState {
         painter.rect_filled(corner_rect, 0.0, Color32::from_rgb(34, 36, 40));
         painter.rect_stroke(corner_rect, 0.0, Stroke::new(1.0_f32, Color32::from_rgb(58, 61, 68)), StrokeKind::Inside);
 
+        // ── Bottom Horizontal Timeline Scrollbar (with playhead & song extent markers) ──
+        let max_note_tick = project
+            .active_track()
+            .notes
+            .iter()
+            .map(|n| n.pos_tick + n.dur_tick)
+            .max()
+            .unwrap_or(0);
+        let ph_tick = ms_to_tick(playhead_ms, bpm, project.resolution).max(0);
+        let content_beats = ((max_note_tick.max(ph_tick) as f32 / res) + 8.0).max(32.0);
+        let total_w = (content_beats * ppb).max(canvas_rect.width() + self.scroll_x);
+        let max_scroll_x = (total_w - canvas_rect.width()).max(1.0);
+        let vis_frac = (canvas_rect.width() / total_w).clamp(0.04, 1.0);
+        let h_thumb_w = (hscroll_rect.width() * vis_frac).max(28.0);
+        let h_thumb_travel = (hscroll_rect.width() - h_thumb_w).max(0.0);
+        let h_scroll_frac = (self.scroll_x / max_scroll_x).clamp(0.0, 1.0);
+        let h_thumb_x = hscroll_rect.left() + h_thumb_travel * h_scroll_frac;
+        let h_thumb_rect = Rect::from_min_max(
+            Pos2::new(h_thumb_x, hscroll_rect.top() + 2.0),
+            Pos2::new(h_thumb_x + h_thumb_w, hscroll_rect.bottom() - 2.0),
+        );
+        painter.rect_filled(hscroll_corner, 0.0, Color32::from_rgb(30, 32, 36));
+        painter.rect_filled(hscroll_rect, 0.0, Color32::from_rgb(24, 26, 30));
+        painter.line_segment(
+            [hscroll_corner.left_top(), hscroll_rect.right_top()],
+            Stroke::new(1.0_f32, Color32::from_rgb(52, 55, 62)),
+        );
+        // Song notes mini span bar inside scrollbar track
+        if max_note_tick > 0 {
+            let song_end_x = hscroll_rect.left()
+                + ((max_note_tick as f32 / res) * ppb / total_w).clamp(0.0, 1.0) * hscroll_rect.width();
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(hscroll_rect.left(), hscroll_rect.center().y - 1.5),
+                    Pos2::new(song_end_x.max(hscroll_rect.left() + 2.0), hscroll_rect.center().y + 1.5),
+                ),
+                0.0,
+                Color32::from_rgba_unmultiplied(track_color.r(), track_color.g(), track_color.b(), 65),
+            );
+        }
+        let h_thumb_hovered = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| h_thumb_rect.contains(p));
+        let h_thumb_dragging = matches!(self.drag, Some(DragKind::HScroll { .. }));
+        let h_thumb_col = if h_thumb_dragging {
+            Color32::from_rgb(86, 144, 156)
+        } else if h_thumb_hovered {
+            Color32::from_rgb(104, 114, 128)
+        } else {
+            Color32::from_rgb(70, 76, 86)
+        };
+        painter.rect_filled(h_thumb_rect, CornerRadius::same(4), h_thumb_col);
+        // Playhead position notch inside scrollbar
+        let ph_bar_x = hscroll_rect.left()
+            + ((ph_tick as f32 / res) * ppb / total_w).clamp(0.0, 1.0) * hscroll_rect.width();
+        painter.line_segment(
+            [Pos2::new(ph_bar_x, hscroll_rect.top() + 1.0), Pos2::new(ph_bar_x, hscroll_rect.bottom() - 1.0)],
+            Stroke::new(2.0_f32, Color32::from_rgb(92, 162, 174)),
+        );
+
         // ── 鼠标交互 ──
         let pointer_pos = ui.input(|i| i.pointer.interact_pos());
         let press_origin = ui.input(|i| i.pointer.press_origin());
         let hover_pos = ui.input(|i| i.pointer.hover_pos());
         let ctrl = ui.input(|i| i.modifiers.ctrl);
+        let shift = ui.input(|i| i.modifiers.shift);
         let alt = ui.input(|i| i.modifiers.alt);
 
         let y_to_abs_midi = |y: f32| {
@@ -1015,7 +1277,7 @@ impl PianoRollState {
                 if is_blocked(hp) {
                     // Yield hover cursor to floating tool islands
                 } else if canvas_rect.contains(hp) {
-                    if self.tool == ToolMode::PitchDraw {
+                    if self.tool == ToolMode::PitchDraw || self.tool == ToolMode::Split {
                         ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
                     } else if let Some((_, nr)) = note_rects.iter().rev().find(|(_, nr)| nr.contains(hp)) {
                         let ew = note_edge_width(nr.width());
@@ -1027,7 +1289,7 @@ impl PianoRollState {
                     } else if self.tool == ToolMode::Pencil {
                         ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
                     }
-                } else if ruler_rect.contains(hp) || kb_rect.contains(hp) {
+                } else if ruler_rect.contains(hp) || kb_rect.contains(hp) || hscroll_rect.contains(hp) {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
             }
@@ -1076,9 +1338,82 @@ impl PianoRollState {
             }
         }
 
-        // 双击：音符上打开行内歌词编辑；空白处添加新音符（直绘音高模式下禁用以免误触）
+        // Split-tool hover preview line on notes
+        if self.tool == ToolMode::Split && self.drag.is_none() {
+            if let Some(hp) = hover_pos {
+                if canvas_rect.contains(hp) && !is_blocked(hp) {
+                    if let Some((nid, nr)) = note_rects.iter().rev().find(|(_, nr)| nr.contains(hp)) {
+                        if let Some(n) = project.active_track().notes.iter().find(|n| n.id == *nid) {
+                            if n.dur_tick >= 30 {
+                                let empty_ex = HashSet::new();
+                                let (snapped, _) = snap_tick_magnetic(
+                                    x_to_tick(hp.x),
+                                    &project.active_track().notes,
+                                    &empty_ex,
+                                    project.resolution,
+                                    self.snap_div,
+                                    self.snap_enabled,
+                                    alt,
+                                    ppb,
+                                );
+                                let cut_tick = snapped.clamp(n.pos_tick + 15, n.pos_tick + n.dur_tick - 15);
+                                let cx = tick_to_x(cut_tick);
+                                let cut_col = Color32::from_rgb(236, 174, 82);
+                                cp.line_segment(
+                                    [Pos2::new(cx, nr.top() - 4.0), Pos2::new(cx, nr.bottom() + 4.0)],
+                                    Stroke::new(1.8_f32, cut_col),
+                                );
+                                let pill_r = Rect::from_min_size(
+                                    Pos2::new((cx + 6.0).min(canvas_rect.right() - 56.0), (nr.top() - 20.0).max(canvas_rect.top() + 2.0)),
+                                    Vec2::new(48.0, 16.0),
+                                );
+                                cp.rect_filled(pill_r, CornerRadius::same(3), Color32::from_rgb(22, 24, 28));
+                                cp.rect_stroke(pill_r, CornerRadius::same(3), Stroke::new(1.0_f32, cut_col), StrokeKind::Inside);
+                                cp.text(pill_r.center(), Align2::CENTER_CENTER, tr(lang, "Cut", "切割", "分割"), FontId::proportional(9.5), cut_col);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Immediate piano-key press-and-hold (0px drag threshold, sustains sound & highlights while held)
+        let primary_pressed_now = ui.input(|i| i.pointer.primary_pressed());
+        let primary_down_now = ui.input(|i| i.pointer.primary_down());
+        if primary_pressed_now && self.drag.is_none() {
+            if let Some(pos) = press_origin.or(pointer_pos) {
+                if kb_rect.contains(pos) && !is_blocked(pos) {
+                    let midi = y_to_midi(pos.y);
+                    self.active_key_midi = Some((midi, now));
+                    self.drag = Some(DragKind::PianoKey { midi });
+                    out.hold_pitch = Some(midi);
+                }
+            }
+        }
+        if let Some(DragKind::PianoKey { midi: held_midi }) = self.drag {
+            if primary_down_now {
+                let next_midi = ui
+                    .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()))
+                    .map(|p| y_to_midi(p.y))
+                    .unwrap_or(held_midi);
+                self.active_key_midi = Some((next_midi, now));
+                if next_midi != held_midi {
+                    self.drag = Some(DragKind::PianoKey { midi: next_midi });
+                    out.hold_pitch = Some(next_midi);
+                }
+                ui.ctx().request_repaint();
+            } else {
+                self.drag = None;
+                self.active_key_midi = None;
+                out.release_pitch = true;
+            }
+        }
+
+        // 双击：音符上打开行内歌词编辑；空白处添加新音符（直绘音高与切割模式下禁用以免误触）
         let mut just_opened_inline_edit = false;
-        if resp.double_clicked_by(egui::PointerButton::Primary) && self.tool != ToolMode::PitchDraw {
+        if resp.double_clicked_by(egui::PointerButton::Primary)
+            && !matches!(self.tool, ToolMode::PitchDraw | ToolMode::Split)
+        {
             if let Some(pos) = pointer_pos {
                 if is_blocked(pos) {
                     // Ignore double-clicks on floating islands
@@ -1122,7 +1457,28 @@ impl PianoRollState {
             let hit_pos = if is_drag_start { press_origin.or(pointer_pos) } else { pointer_pos };
             if let Some(pos) = hit_pos {
                 if is_blocked(pos) {
-                    // Ignore clicks/drags starting on floating tool islands
+                    // Ignore clicks/drags starting on floating tool islands or context menu
+                } else if hscroll_rect.contains(pos) {
+                    if h_thumb_rect.contains(pos) && is_drag_start {
+                        self.drag = Some(DragKind::HScroll {
+                            start_x: pos.x,
+                            orig_scroll_x: self.scroll_x,
+                            thumb_travel: h_thumb_travel,
+                            max_scroll_x,
+                        });
+                    } else {
+                        let frac = ((pos.x - hscroll_rect.left() - h_thumb_w * 0.5) / h_thumb_travel.max(1.0)).clamp(0.0, 1.0);
+                        self.scroll_x = frac * max_scroll_x;
+                        out.user_scrolled_h = true;
+                        if is_drag_start {
+                            self.drag = Some(DragKind::HScroll {
+                                start_x: pos.x,
+                                orig_scroll_x: self.scroll_x,
+                                thumb_travel: h_thumb_travel,
+                                max_scroll_x,
+                            });
+                        }
+                    }
                 } else if ruler_rect.contains(pos) {
                     let tick = x_to_tick(pos.x).max(0);
                     out.scrub_ms = Some(tick_to_ms(tick, bpm, project.resolution));
@@ -1130,9 +1486,46 @@ impl PianoRollState {
                         self.drag = Some(DragKind::Scrub);
                     }
                 } else if kb_rect.contains(pos) {
-                    let midi = y_to_midi(pos.y);
-                    out.preview_midi = Some(midi);
-                    self.active_key_midi = Some((midi, now));
+                    // Handled immediately on primary_pressed by DragKind::PianoKey
+                } else if self.tool == ToolMode::Split && canvas_rect.contains(pos) {
+                    if let Some((nid, _)) = note_rects.iter().rev().find(|(_, nr)| nr.contains(pos)).copied() {
+                        let empty_ex = HashSet::new();
+                        let (snapped, _) = snap_tick_magnetic(
+                            x_to_tick(pos.x),
+                            &project.active_track().notes,
+                            &empty_ex,
+                            project.resolution,
+                            self.snap_div,
+                            self.snap_enabled,
+                            alt,
+                            ppb,
+                        );
+                        let mut split_copy: Option<Note> = None;
+                        if let Some(n) = project.active_track_mut().notes.iter_mut().find(|n| n.id == nid) {
+                            if n.dur_tick >= 30 {
+                                let cut_tick = snapped.clamp(n.pos_tick + 15, n.pos_tick + n.dur_tick - 15);
+                                let orig_end = n.pos_tick + n.dur_tick;
+                                if cut_tick > n.pos_tick && cut_tick < orig_end {
+                                    out.push_undo = true;
+                                    n.dur_tick = cut_tick - n.pos_tick;
+                                    let mut right = n.clone();
+                                    right.pos_tick = cut_tick;
+                                    right.dur_tick = orig_end - cut_tick;
+                                    right.lyric = "-".into();
+                                    split_copy = Some(right);
+                                }
+                            }
+                        }
+                        if let Some(mut right) = split_copy {
+                            let new_id = project.alloc_note_id();
+                            right.id = new_id;
+                            project.active_track_mut().notes.push(right);
+                            project.sort_active_notes();
+                            self.selected.clear();
+                            self.selected.insert(new_id);
+                            out.edited = true;
+                        }
+                    }
                 } else if self.tool == ToolMode::PitchDraw && canvas_rect.contains(pos) {
                     let cur_tick = x_to_tick(pos.x).max(0);
                     let cur_abs_midi = y_to_abs_midi(pos.y);
@@ -1237,14 +1630,34 @@ impl PianoRollState {
                                 snapshot_pushed: true,
                             });
                         }
-                    } else if !ctrl {
+                    } else if self.tool == ToolMode::Select && is_drag_start {
+                        let additive = ctrl || shift;
+                        if !additive {
+                            self.selected.clear();
+                        }
+                        self.box_base_selected = self.selected.clone();
+                        self.drag = Some(DragKind::BoxSelect {
+                            start: pos,
+                            cur: pos,
+                            additive,
+                        });
+                    } else if !ctrl && !shift {
                         self.selected.clear();
                     }
                 }
             }
         }
 
-        // 右键直绘音高擦除
+        // Close context menu when clicking outside with primary button
+        if self.context_menu_pos.is_some()
+            && ui.input(|i| i.pointer.primary_pressed())
+            && ui.input(|i| i.pointer.press_origin()).is_some_and(|p| !self.context_menu_rect.contains(p))
+        {
+            self.context_menu_pos = None;
+            self.context_menu_rect = Rect::NOTHING;
+        }
+
+        // Right-click: pitch erase in PitchDraw mode, otherwise note/canvas context menu
         if self.tool == ToolMode::PitchDraw
             && (resp.clicked_by(egui::PointerButton::Secondary) || resp.drag_started_by(egui::PointerButton::Secondary))
         {
@@ -1262,10 +1675,26 @@ impl PianoRollState {
                     }
                 }
             }
+        } else if self.tool != ToolMode::PitchDraw && resp.clicked_by(egui::PointerButton::Secondary) {
+            if let Some(pos) = pointer_pos {
+                if canvas_rect.contains(pos) && !blocked_contains(&self.blocked_rects, pos) {
+                    if let Some((nid, _)) = note_rects.iter().rev().find(|(_, nr)| nr.contains(pos)).copied() {
+                        if !self.selected.contains(&nid) {
+                            self.selected.clear();
+                            self.selected.insert(nid);
+                        }
+                        self.context_menu_pos = Some(pos);
+                        self.context_menu_on_note = true;
+                    } else {
+                        self.context_menu_pos = Some(pos);
+                        self.context_menu_on_note = false;
+                    }
+                }
+            }
         }
 
-        // 拖拽进行中
-        if let Some(drag_state) = self.drag {
+        // 拖拽进行中（PianoKey 由上面 primary_down 分支独立驱动）
+        if let Some(drag_state) = self.drag.filter(|d| !matches!(d, DragKind::PianoKey { .. })) {
             let primary_drag = resp.dragged_by(egui::PointerButton::Primary);
             let secondary_drag = resp.dragged_by(egui::PointerButton::Secondary);
             if primary_drag || secondary_drag {
@@ -1311,6 +1740,36 @@ impl PianoRollState {
                         DragKind::Scrub if primary_drag => {
                             let tick = x_to_tick(pos.x).max(0);
                             out.scrub_ms = Some(tick_to_ms(tick, bpm, project.resolution));
+                        }
+                        DragKind::HScroll { start_x, orig_scroll_x, thumb_travel, max_scroll_x } if primary_drag => {
+                            if thumb_travel > 1.0 {
+                                let dx = pos.x - start_x;
+                                self.scroll_x = (orig_scroll_x + (dx / thumb_travel) * max_scroll_x).clamp(0.0, max_scroll_x);
+                                out.user_scrolled_h = true;
+                            }
+                        }
+                        DragKind::BoxSelect { start, additive, .. } if primary_drag => {
+                            let sel_rect = Rect::from_two_pos(start, pos).intersect(canvas_rect);
+                            if additive {
+                                self.selected = self.box_base_selected.clone();
+                            } else {
+                                self.selected.clear();
+                            }
+                            for n in &project.active_track().notes {
+                                let nx0 = tick_to_x(n.pos_tick);
+                                let nx1 = tick_to_x(n.pos_tick + n.dur_tick).max(nx0 + 6.0);
+                                let ny0 = midi_to_y(n.tone) + 1.5;
+                                let ny1 = ny0 + rh - 3.0;
+                                let nr = Rect::from_min_max(Pos2::new(nx0, ny0), Pos2::new(nx1, ny1));
+                                if nr.intersects(sel_rect) {
+                                    self.selected.insert(n.id);
+                                }
+                            }
+                            self.drag = Some(DragKind::BoxSelect {
+                                start,
+                                cur: pos,
+                                additive,
+                            });
                         }
                         DragKind::Move {
                             anchor_id,
@@ -1518,9 +1977,197 @@ impl PianoRollState {
                 if matches!(drag_state, DragKind::Move { .. } | DragKind::ResizeStart { .. }) {
                     project.sort_active_notes();
                 }
+                if matches!(drag_state, DragKind::BoxSelect { .. }) {
+                    self.box_base_selected.clear();
+                }
                 self.drag = None;
                 self.snap_guide_tick = None;
                 self.last_preview_midi = -1;
+            }
+        }
+
+        // Render active marquee selection rectangle
+        if let Some(DragKind::BoxSelect { start, cur, .. }) = self.drag {
+            let sel_rect = Rect::from_two_pos(start, cur).intersect(canvas_rect);
+            cp.rect_filled(sel_rect, CornerRadius::same(2), Color32::from_rgba_unmultiplied(86, 144, 156, 38));
+            cp.rect_stroke(
+                sel_rect,
+                CornerRadius::same(2),
+                Stroke::new(1.0_f32, Color32::from_rgb(110, 190, 206)),
+                StrokeKind::Inside,
+            );
+        }
+
+        // ── Right-click Note / Canvas Context Menu ──
+        if let Some(mpos) = self.context_menu_pos {
+            let screen = ui.ctx().screen_rect();
+            let menu_w = 190.0_f32;
+            let approx_h = if self.context_menu_on_note { 295.0_f32 } else { 98.0_f32 };
+            let clamped = Pos2::new(
+                mpos.x.min((screen.right() - menu_w - 6.0).max(screen.left())),
+                mpos.y.min((screen.bottom() - approx_h - 6.0).max(screen.top())),
+            );
+            let click_tick = self.quantize_tick(x_to_tick(mpos.x), project.resolution);
+            let click_midi = y_to_midi(mpos.y);
+            let on_note = self.context_menu_on_note;
+            let sel_cnt = self.selected.len();
+            let has_clip = !self.clipboard.is_empty();
+            let single_info = if sel_cnt == 1 {
+                let id = *self.selected.iter().next().unwrap();
+                project
+                    .active_track()
+                    .notes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map(|n| (id, n.lyric.clone(), n.tone))
+            } else {
+                None
+            };
+            let mut close_menu = false;
+            let area_resp = egui::Area::new(egui::Id::new("piano_note_ctx_menu"))
+                .fixed_pos(clamped)
+                .order(egui::Order::Tooltip)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(34, 36, 40))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(76, 80, 89)))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(egui::Margin::same(5))
+                        .show(ui, |ui| {
+                            ui.set_min_width(menu_w - 10.0);
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+                            let menu_btn = |ui: &mut egui::Ui, label: &str, enabled: bool, color: Color32| {
+                                ui.add_enabled(
+                                    enabled,
+                                    egui::Button::new(RichText::new(label).size(11.5).color(if enabled { color } else { Color32::from_rgb(96, 100, 110) }))
+                                        .fill(Color32::TRANSPARENT)
+                                        .min_size(Vec2::new(menu_w - 14.0, 22.0)),
+                                )
+                            };
+                            let fg = Color32::from_rgb(220, 224, 230);
+                            if on_note {
+                                let hdr = if let Some((_, ref lyr, tone)) = single_info {
+                                    format!("{} · {}", lyr, midi_to_name(tone))
+                                } else {
+                                    format!("{sel_cnt} notes")
+                                };
+                                ui.label(RichText::new(hdr).monospace().size(10.0).color(Color32::from_rgb(122, 168, 180)));
+                                ui.separator();
+
+                                if let Some((id, ref lyr, _)) = single_info {
+                                    if menu_btn(ui, tr(lang, "Edit Lyric  F2", "编辑歌词  F2", "歌詞編集  F2"), true, fg).clicked() {
+                                        self.start_inline_edit(id, lyr);
+                                        close_menu = true;
+                                    }
+                                }
+                                if menu_btn(ui, tr(lang, "Play Selected", "试听选中", "選択再生"), sel_cnt > 0, Color32::from_rgb(110, 190, 206)).clicked() {
+                                    out.play_selected = true;
+                                    close_menu = true;
+                                }
+                                ui.separator();
+                                if menu_btn(ui, tr(lang, "Cut  Ctrl+X", "剪切  Ctrl+X", "切り取り  Ctrl+X"), sel_cnt > 0, fg).clicked() {
+                                    out.push_undo = true;
+                                    self.cut_selected(project);
+                                    out.edited = true;
+                                    close_menu = true;
+                                }
+                                if menu_btn(ui, tr(lang, "Copy  Ctrl+C", "复制  Ctrl+C", "コピー  Ctrl+C"), sel_cnt > 0, fg).clicked() {
+                                    self.copy_selected(project);
+                                    close_menu = true;
+                                }
+                                if menu_btn(ui, tr(lang, "Paste  Ctrl+V", "粘贴  Ctrl+V", "貼付  Ctrl+V"), has_clip, fg).clicked() {
+                                    out.push_undo = true;
+                                    self.paste_at_tick(project, click_tick);
+                                    out.edited = true;
+                                    close_menu = true;
+                                }
+                                if menu_btn(ui, tr(lang, "Duplicate  Ctrl+D", "复制并后接  Ctrl+D", "複製  Ctrl+D"), sel_cnt > 0, fg).clicked() {
+                                    out.push_undo = true;
+                                    self.duplicate_selected(project);
+                                    out.edited = true;
+                                    close_menu = true;
+                                }
+                                if menu_btn(ui, tr(lang, "Split in Half", "一分为二", "2分割"), sel_cnt > 0, fg).clicked() {
+                                    out.push_undo = true;
+                                    if self.split_selected(project) > 0 {
+                                        out.edited = true;
+                                    }
+                                    close_menu = true;
+                                }
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(tr(lang, "Pitch", "移调", "移調")).size(10.5).color(Color32::from_rgb(150, 156, 166)));
+                                    for (delta, lbl) in [(-12, "-8v"), (-1, "-1"), (1, "+1"), (12, "+8v")] {
+                                        if ui.add(egui::Button::new(RichText::new(lbl).monospace().size(10.0)).min_size(Vec2::new(30.0, 20.0))).clicked() {
+                                            out.push_undo = true;
+                                            let sel = &self.selected;
+                                            for n in &mut project.active_track_mut().notes {
+                                                if sel.contains(&n.id) {
+                                                    n.tone = (n.tone + delta).clamp(MIN_MIDI, MAX_MIDI);
+                                                }
+                                            }
+                                            out.edited = true;
+                                            close_menu = true;
+                                        }
+                                    }
+                                });
+                                if menu_btn(ui, tr(lang, "Reset Pitch / Vib", "重置音高 / 颤音", "ピッチ/ビブ初期化"), sel_cnt > 0, fg).clicked() {
+                                    out.push_undo = true;
+                                    let sel = &self.selected;
+                                    for n in &mut project.active_track_mut().notes {
+                                        if sel.contains(&n.id) {
+                                            n.pitch_points = Note::default_pitch_points();
+                                            n.vibrato = crate::project::Vibrato::default();
+                                        }
+                                    }
+                                    out.edited = true;
+                                    close_menu = true;
+                                }
+                                ui.separator();
+                                if menu_btn(ui, tr(lang, "Select All  Ctrl+A", "全选  Ctrl+A", "すべて選択  Ctrl+A"), true, fg).clicked() {
+                                    self.select_all(project);
+                                    close_menu = true;
+                                }
+                                if menu_btn(ui, tr(lang, "Delete  Del", "删除  Del", "削除  Del"), sel_cnt > 0, Color32::from_rgb(220, 118, 118)).clicked() {
+                                    out.push_undo = true;
+                                    let sel = &self.selected;
+                                    project.active_track_mut().notes.retain(|n| !sel.contains(&n.id));
+                                    self.selected.clear();
+                                    out.edited = true;
+                                    close_menu = true;
+                                }
+                            } else {
+                                if menu_btn(ui, tr(lang, "Add Note Here", "在此添加音符", "ここにノート追加"), true, fg).clicked() {
+                                    let dur = self.snap_ticks(project.resolution).max(240);
+                                    out.push_undo = true;
+                                    let id = project.alloc_note_id();
+                                    project.active_track_mut().notes.push(Note::new_default(id, click_tick, dur, click_midi, "あ".into()));
+                                    project.sort_active_notes();
+                                    self.selected.clear();
+                                    self.selected.insert(id);
+                                    out.edited = true;
+                                    out.preview_midi = Some(click_midi);
+                                    self.active_key_midi = Some((click_midi, now));
+                                    close_menu = true;
+                                }
+                                if menu_btn(ui, tr(lang, "Paste Here  Ctrl+V", "粘贴到此  Ctrl+V", "ここに貼付  Ctrl+V"), has_clip, fg).clicked() {
+                                    out.push_undo = true;
+                                    self.paste_at_tick(project, click_tick);
+                                    out.edited = true;
+                                    close_menu = true;
+                                }
+                                ui.separator();
+                                if menu_btn(ui, tr(lang, "Select All  Ctrl+A", "全选  Ctrl+A", "すべて選択  Ctrl+A"), true, fg).clicked() {
+                                    self.select_all(project);
+                                    close_menu = true;
+                                }
+                            }
+                        });
+                });
+            self.context_menu_rect = area_resp.response.rect;
+            if close_menu {
+                self.context_menu_pos = None;
+                self.context_menu_rect = Rect::NOTHING;
             }
         }
 
@@ -1607,12 +2254,17 @@ impl PianoRollState {
                     if n.lyric != trimmed {
                         out.push_undo = true;
                         n.lyric = trimmed;
+                        n.phoneme.clear();
                         out.edited = true;
                     }
                 }
             }
         }
     }
+}
+
+fn blocked_contains(rects: &[Rect], p: Pos2) -> bool {
+    rects.iter().any(|r| r.contains(p))
 }
 
 /// 将钢琴窗直绘绝对音高笔画转换为相对于基础音高曲线的 5-tick 偏移量并写入音轨

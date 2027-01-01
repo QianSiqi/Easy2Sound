@@ -147,11 +147,12 @@ pub fn parse_ust_to_e2s<P: AsRef<Path>>(ust_path: P) -> std::io::Result<E2sProje
 
     let mut project = E2sProject {
         resampler: "ai_default".to_string(),
-        wavtool: "wavtool.exe".to_string(),
+        wavtool: format!("wavtool{}", std::env::consts::EXE_SUFFIX),
         singer: if singer_str.is_empty() { "teto_roma".to_string() } else { singer_str },
         phonemer: String::new(),
         tempo: tempo_f32,
         notes: Vec::new(),
+        tracks: Vec::new(),
     };
 
     for n_map in notes_raw {
@@ -193,6 +194,10 @@ pub fn parse_ust_to_e2s<P: AsRef<Path>>(ust_path: P) -> std::io::Result<E2sProje
                     note.vib_end = ((p1 / 100.0) * length as f32).round().to_string();
                     note.vib_hard = p2.round().to_string();
                     note.vib_hz = p3.round().to_string();
+                    let start_pct = p0.clamp(0.0, 100.0);
+                    let end_pct = p1.clamp(start_pct, 100.0);
+                    let frequency_hz = (p3 / 10.0).clamp(1.0, 15.0);
+                    note.vibrato = format!("{start_pct:.2},{end_pct:.2},{frequency_hz:.3},{p2:.2},15,15,0");
                 }
             }
         }

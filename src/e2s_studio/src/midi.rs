@@ -261,6 +261,7 @@ pub fn import_midi(path: &Path) -> Result<Project, String> {
             flags: String::new(),
             notes,
             pitch_curve: BTreeMap::new(),
+            segment_cuts: Vec::new(),
         });
     }
 
@@ -276,6 +277,7 @@ pub fn import_midi(path: &Path) -> Result<Project, String> {
     Ok(Project {
         name: proj_name,
         bpm: bpm.unwrap_or(120.0),
+        tempo_map: Vec::new(),
         beats_per_bar,
         beat_unit,
         resolution: target_res,

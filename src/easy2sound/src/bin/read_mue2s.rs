@@ -35,7 +35,8 @@ fn main() {
         let track_out = PathBuf::from(format!("tmp/track_{}.wav", i));
         println!("[mue2s] rendering track {}/{} (vol={}): {}", i + 1, tracks.len(), trk.volume, trk.file.display());
 
-        let status = std::process::Command::new(std::env::current_exe().unwrap().with_file_name("read_e2s.exe"))
+        let read_e2s_name = format!("read_e2s{}", std::env::consts::EXE_SUFFIX);
+        let status = std::process::Command::new(std::env::current_exe().unwrap().with_file_name(read_e2s_name))
             .arg(&trk.file)
             .arg(&track_out)
             .status();

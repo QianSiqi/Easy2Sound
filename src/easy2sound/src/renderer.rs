@@ -9,8 +9,40 @@ use crate::e2s::{
 };
 use crate::neural::OnnxNeuralRenderer;
 use crate::phones::{
-    allocate_phone_frames, is_silence, is_unvoiced, load_phone_durations_from_dir, split_phoneme,
+    allocate_phone_frames, is_silence, is_unvoiced, load_phone_durations_from_dir, phone_class,
+    split_phoneme,
 };
+
+fn parse_vibrato_params(note: &Note) -> (f32, f32, f32, f32, f32, f32, f32) {
+    let values: Vec<f32> = note.vibrato.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    if values.len() >= 7 {
+        return (
+            values[0].clamp(0.0, 100.0), values[1].clamp(0.0, 100.0),
+            values[2].clamp(1.0, 15.0), values[3].clamp(0.0, 200.0),
+            values[4].clamp(0.0, 100.0), values[5].clamp(0.0, 100.0),
+            values[6].clamp(0.0, 100.0),
+        );
+    }
+    if values.len() >= 3 {
+        let length = values[0].clamp(0.0, 100.0);
+        let period = values[1].clamp(5.0, 500.0);
+        return (
+            100.0 - length, 100.0, 1000.0 / period, values[2].clamp(0.0, 200.0),
+            values.get(3).copied().unwrap_or(15.0).clamp(0.0, 100.0),
+            values.get(4).copied().unwrap_or(15.0).clamp(0.0, 100.0),
+            values.get(5).copied().unwrap_or(0.0).clamp(0.0, 100.0),
+        );
+    }
+    if let (Ok(start), Ok(end), Ok(raw_hz), Ok(depth)) = (
+        note.vib_start.parse::<f32>(), note.vib_end.parse::<f32>(),
+        note.vib_hz.parse::<f32>(), note.vib_hard.parse::<f32>(),
+    ) {
+        let start_pct = (start / note.length.max(1) as f32 * 100.0).clamp(0.0, 100.0);
+        let end_pct = (end / note.length.max(1) as f32 * 100.0).clamp(start_pct, 100.0);
+        return (start_pct, end_pct, if raw_hz > 0.0 { (raw_hz / 10.0).clamp(1.0, 15.0) } else { 1000.0 / 175.0 }, depth.clamp(0.0, 200.0), 15.0, 15.0, 0.0);
+    }
+    (100.0, 100.0, 1000.0 / 175.0, 0.0, 15.0, 15.0, 0.0)
+}
 
 pub struct Renderer {
     pub neural: OnnxNeuralRenderer,
@@ -39,8 +71,8 @@ impl Renderer {
         let tg_candidates = [
             singer_p.join("TextGrid"),
             singer_p.parent().unwrap_or(singer_p).join("teto_roma").join("TextGrid"),
-            PathBuf::from(r"src\teto_roma\TextGrid"),
-            PathBuf::from(r"teto_roma\TextGrid"),
+            PathBuf::from("src").join("teto_roma").join("TextGrid"),
+            PathBuf::from("teto_roma").join("TextGrid"),
         ];
 
         let mut phone_durations = HashMap::new();
@@ -96,6 +128,11 @@ impl Renderer {
         let frame_count = ((total_ms / frame_ms).ceil() as usize).max(1);
 
         let mut midi = vec![0.0f32; frame_count];
+        let mut note_gain = vec![1.0f32; frame_count];
+        let mut breath_curve = vec![0.0f32; frame_count];
+        let mut tension_curve = vec![0.0f32; frame_count];
+        let mut gender_curve = vec![0.0f32; frame_count];
+        let mut vibrato_curve = vec![0.0f32; frame_count];
         let mut voiced = vec![0.0f32; frame_count];
         let mut phonemes = vec!["<sil>".to_string(); frame_count];
         let mut phone_positions = vec![[0.0f32, 0.0f32]; frame_count];
@@ -106,6 +143,8 @@ impl Renderer {
         }
 
         let mut has_manual_pitch = false;
+        let mut previous_vowels: Vec<String> = Vec::new();
+        let mut sustain_vowel_index = 0usize;
 
         for (i, note) in notes.iter().enumerate() {
             let p_raw = if !note.phoneme.is_empty() {
@@ -113,7 +152,17 @@ impl Renderer {
             } else {
                 &note.lyric
             };
-            let p_trimmed = p_raw.trim();
+            let raw_trimmed = p_raw.trim();
+            let is_sustain = matches!(raw_trimmed, "-" | "+" | "ー" | "—" | "~" | "～");
+            let p_trimmed = if is_sustain {
+                let vowel = previous_vowels.get(sustain_vowel_index)
+                    .or_else(|| previous_vowels.last())
+                    .map(String::as_str).unwrap_or("<sil>");
+                sustain_vowel_index = sustain_vowel_index.saturating_add(1);
+                vowel
+            } else {
+                raw_trimmed
+            };
             let start_ms = start_ms_list[i];
             let dur_ms = length_ms_list[i];
 
@@ -125,9 +174,65 @@ impl Renderer {
             if note_frames == 0 {
                 continue;
             }
+            let volume_gain = (note.volume / 100.0).clamp(0.0, 2.0);
+            for frame in start_frame..end_frame {
+                note_gain[frame] = volume_gain;
+                breath_curve[frame] = note.breath.clamp(0.0, 100.0);
+                tension_curve[frame] = note.tension.clamp(-100.0, 100.0);
+                gender_curve[frame] = note.gender.clamp(-100.0, 100.0);
+            }
+            let (vib_start_pct, vib_end_pct, vib_frequency_hz, vib_depth, vib_fade_in, vib_fade_out, vib_shift) =
+                parse_vibrato_params(note);
+            if vib_end_pct > vib_start_pct && vib_frequency_hz > 0.0 && vib_depth > 0.0 {
+                let vib_start = start_frame + (note_frames as f32 * vib_start_pct / 100.0).round() as usize;
+                let vib_end = (start_frame + (note_frames as f32 * vib_end_pct / 100.0).round() as usize).clamp(vib_start + 1, end_frame);
+                let vib_frames = vib_end.saturating_sub(vib_start).max(1);
+                let fade_in_frames = (vib_frames as f32 * vib_fade_in / 100.0).round() as usize;
+                let fade_out_frames = (vib_frames as f32 * vib_fade_out / 100.0).round() as usize;
+                for frame in vib_start..vib_end {
+                    let local = frame - vib_start;
+                    let mut envelope = 1.0f32;
+                    if fade_in_frames > 0 { envelope = envelope.min(local as f32 / fade_in_frames as f32); }
+                    let remain = vib_end - 1 - frame;
+                    if fade_out_frames > 0 { envelope = envelope.min(remain as f32 / fade_out_frames as f32); }
+                    envelope = envelope.clamp(0.0, 1.0);
+                    let elapsed_ms = local as f32 * frame_ms;
+                    let phase = std::f32::consts::TAU * (elapsed_ms * vib_frequency_hz / 1000.0 + vib_shift / 100.0);
+                    vibrato_curve[frame] += vib_depth * envelope * phase.sin();
+                }
+            }
 
             if is_silence(p_trimmed) || is_silence(&p_trimmed.to_lowercase()) {
+                if !is_sustain { previous_vowels.clear(); sustain_vowel_index = 0; }
                 continue;
+            }
+            let parts = split_phoneme(p_trimmed, &vocab_set);
+            let explicitly_separated = p_trimmed.contains(',') || p_trimmed.contains(' ');
+            let all_explicit_parts_supported = !explicitly_separated || p_trimmed
+                .split(|c| c == ',' || c == ' ')
+                .filter(|part| !part.trim().is_empty())
+                .all(|part| vocab_set.contains(part) || vocab_set.contains(&part.to_lowercase()));
+            if parts.is_empty() || parts.iter().all(|part| is_silence(part)) || !all_explicit_parts_supported {
+                // Unknown phones are rendered as silence. Keep the note's timeline and
+                // controls intact so a partial phoneme inventory cannot abort a phrase.
+                if !is_sustain { previous_vowels.clear(); sustain_vowel_index = 0; }
+                continue;
+            }
+            if !is_sustain {
+                previous_vowels = parts.iter()
+                    .filter(|part| matches!(phone_class(part), "vowel" | "syllabic_nasal"))
+                    .cloned()
+                    .collect();
+                if previous_vowels.is_empty() {
+                    if let Some(vowel) = parts.iter().rev().find_map(|part| {
+                        let tail = part.chars().last()?;
+                        if matches!(tail, 'a' | 'i' | 'u' | 'e' | 'o' | 'A' | 'I' | 'U' | 'E' | 'O'
+                            | 'あ' | 'い' | 'う' | 'え' | 'お' | 'ん') {
+                            Some(tail.to_string())
+                        } else { None }
+                    }) { previous_vowels.push(vowel); }
+                }
+                sustain_vowel_index = 0;
             }
 
             // Check manual pitch
@@ -155,11 +260,22 @@ impl Renderer {
                 voiced[start_frame + f] = 1.0;
             }
 
-            let parts = split_phoneme(p_trimmed, &vocab_set);
+            // Higher UTAU velocity shortens consonant allocation; 100 keeps the trained timing.
+            let velocity = note.velocity.clamp(25, 400) as f32;
+            let velocity_scaled_durations;
+            let duration_map = if (velocity - 100.0).abs() > 0.01 {
+                let scale = (100.0 / velocity).clamp(0.25, 4.0);
+                velocity_scaled_durations = self.phone_durations_ms.iter()
+                    .map(|(phone, ms)| (phone.clone(), ms * scale))
+                    .collect::<HashMap<_, _>>();
+                &velocity_scaled_durations
+            } else {
+                &self.phone_durations_ms
+            };
             let counts = allocate_phone_frames(
                 &parts,
                 note_frames,
-                &self.phone_durations_ms,
+                duration_map,
                 frame_ms,
                 Some(&self.phone_onset_ratios),
             );
@@ -316,6 +432,12 @@ impl Renderer {
                 for pos in phrase_pos {
                     hasher.update((pos[0] * 1000.0).round().to_le_bytes());
                 }
+                for frame in s..e {
+                    hasher.update((breath_curve[frame] * 100.0).round().to_le_bytes());
+                    hasher.update((tension_curve[frame] * 100.0).round().to_le_bytes());
+                    hasher.update((gender_curve[frame] * 100.0).round().to_le_bytes());
+                    hasher.update((vibrato_curve[frame] * 100.0).round().to_le_bytes());
+                }
                 for p in phrase_phones {
                     hasher.update(p.as_bytes());
                     hasher.update(b"|");
@@ -330,7 +452,9 @@ impl Renderer {
                             for chunk in buf.chunks_exact(4) {
                                 data.push(f32::from_le_bytes(chunk.try_into().unwrap()));
                             }
-                            cached_wav = Some(data);
+                            if data.iter().any(|sample| sample.abs() > 1e-8) {
+                                cached_wav = Some(data);
+                            }
                         }
                     }
                 }
@@ -346,13 +470,19 @@ impl Renderer {
                         phrase_voiced,
                         phrase_pos,
                         predict_pitch,
+                        &breath_curve[s..e],
+                        &tension_curve[s..e],
+                        &gender_curve[s..e],
+                        &vibrato_curve[s..e],
                     )?;
                     if let Some(ref cf) = cache_file {
-                        let mut bytes = Vec::with_capacity(w.len() * 4);
-                        for &val in &w {
-                            bytes.extend_from_slice(&val.to_le_bytes());
+                        if w.iter().any(|sample| sample.abs() > 1e-8) {
+                            let mut bytes = Vec::with_capacity(w.len() * 4);
+                            for &val in &w {
+                                bytes.extend_from_slice(&val.to_le_bytes());
+                            }
+                            let _ = std::fs::write(cf, bytes);
                         }
-                        let _ = std::fs::write(cf, bytes);
                     }
                     w
                 }
@@ -393,6 +523,16 @@ impl Renderer {
             let scale = 0.95 / peak;
             for s in &mut out_wav {
                 *s *= scale;
+            }
+        }
+        for (sample_idx, sample) in out_wav.iter_mut().enumerate() {
+            let frame = (sample_idx / hop).min(frame_count.saturating_sub(1));
+            if is_silence(&phonemes[frame]) {
+                // Phrase context padding can synthesize a small tail across a
+                // silence boundary. Keep explicit `sil` frames truly silent.
+                *sample = 0.0;
+            } else {
+                *sample *= note_gain[frame];
             }
         }
 
