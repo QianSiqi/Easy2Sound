@@ -1,0 +1,64 @@
+[package]
+name = "easy2sound"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["load-dynamic", "ndarray", "api-23", "std", "directml"] }
+ndarray = { version = "0.16", features = ["serde"] }
+hound = "3.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+rand = "0.8"
+midly = "0.5"
+encoding_rs = "0.8"
+rayon = "1.10"
+rustfft = "6.2"
+tiny_http = "0.12"
+tao = "0.37"
+wry = "0.57"
+
+[lib]
+name = "easy2sound"
+path = "src/lib.rs"
+
+[[bin]]
+name = "read_e2s"
+path = "src/bin/read_e2s.rs"
+
+[[bin]]
+name = "read_mue2s"
+path = "src/bin/read_mue2s.rs"
+
+[[bin]]
+name = "ust2e2s"
+path = "src/bin/ust2e2s.rs"
+
+[[bin]]
+name = "midi2e2s"
+path = "src/bin/midi2e2s.rs"
+
+[[bin]]
+name = "oto_hira2roma"
+path = "src/bin/oto_hira2roma.rs"
+
+[[bin]]
+name = "wavtool"
+path = "src/bin/wavtool.rs"
+
+[[bin]]
+name = "make_lab"
+path = "src/bin/make_lab.rs"
+
+[[bin]]
+name = "oto2textgrid"
+path = "src/bin/oto2textgrid.rs"
+
+[[bin]]
+name = "e2s"
+path = "src/bin/e2s.rs"
+
+[[bin]]
+name = "webui"
+path = "src/bin/webui.rs"

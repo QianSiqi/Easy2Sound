@@ -1,0 +1,24 @@
+[package]
+name = "xsampa-ysq"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+pinyin = "0.11.0"
+kakasi = "0.1.0"
+
+[[bin]]
+name = "zh-xsampa-ysq"
+path = "src/bin/zh-xsampa-ysq.rs"
+
+[[bin]]
+name = "yue-xsampa-ysq"
+path = "src/bin/yue-xsampa-ysq.rs"
+
+[[bin]]
+name = "ja-xsampa-ysq"
+path = "src/bin/ja-xsampa-ysq.rs"
+
+[[bin]]
+name = "en-xsampa-ysq"
+path = "src/bin/en-xsampa-ysq.rs"
