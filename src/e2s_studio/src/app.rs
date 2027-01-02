@@ -3377,6 +3377,26 @@ impl StudioApp {
                 changed |= inline_slider_row(ui, "LoopR", &mut self.dsp_cfg.auto_loop_ratio, 1.1..=3.0, ar_s, 1.85);
                 let pk_s = format!("{:.2}", self.dsp_cfg.peak_limit);
                 changed |= inline_slider_row(ui, "Peak", &mut self.dsp_cfg.peak_limit, 0.5..=1.0, pk_s, 0.95);
+                ui.add_space(3.0);
+                changed |= ui.checkbox(&mut self.dsp_cfg.wave_norm, tr(l, "Wave norm", "波形归一化", "波形正規化")).changed();
+                changed |= ui.checkbox(&mut self.dsp_cfg.loop_mode, tr(l, "Loop mode", "强制循环", "強制ループ")).changed();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("OriginHop").size(10.5).color(theme_text_secondary()))
+                        .on_hover_text(tr(l, "Source STFT hop size (audio.origin_hop_size)", "源音频帧移（重启后需重新写入配置）", "元音声 hop サイズ"));
+                    let mut oh = self.dsp_cfg.origin_hop_size as i32;
+                    if ui.add(egui::DragValue::new(&mut oh).range(32..=1024).speed(16.0)).changed() {
+                        self.dsp_cfg.origin_hop_size = oh.max(1) as usize;
+                        changed = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Fill").size(10.5).color(theme_text_secondary()))
+                        .on_hover_text(tr(l, "Consonant/tail padding frames (processing.fill)", "前后填充帧数 (processing.fill)", "前後パディング帧数"));
+                    let mut fl = self.dsp_cfg.fill as i32;
+                    if ui.add(egui::DragValue::new(&mut fl).range(0..=64).speed(1.0)).changed() {
+                        self.dsp_cfg.fill = fl.max(0) as usize;
+                        changed = true;
+                    }
+                });
             });
 
         if changed {

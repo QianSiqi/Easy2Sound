@@ -175,6 +175,7 @@ impl Config {
         self.high_bright_db.to_bits().hash(&mut h);
         self.peak_limit.to_bits().hash(&mut h);
         self.fill.hash(&mut h);
+        self.origin_hop_size.hash(&mut h);
         h.finish()
     }
 
