@@ -3573,6 +3573,29 @@ impl StudioApp {
                         );
                     }
                 }
+                let oto_pre_def = resolved_info.as_ref().and_then(|r| r.oto.as_ref()).map(|o| o.preutterance.max(0.0)).unwrap_or(0.0);
+                let oto_ovr_def = resolved_info.as_ref().and_then(|r| r.oto.as_ref()).map(|o| o.overlap.max(0.0)).unwrap_or(0.0);
+                ui.add_space(2.0);
+                for (lbl, slot, def_val) in [
+                    ("Pre", &mut note.preutter_override_ms, oto_pre_def),
+                    ("Ovr", &mut note.overlap_override_ms, oto_ovr_def),
+                    ("STP", &mut note.stp_override_ms, 0.0),
+                ] {
+                    ui.horizontal(|ui| {
+                        let mut manual = slot.is_some();
+                        if ui.checkbox(&mut manual, RichText::new(lbl).size(10.0).color(theme_text_secondary())).changed() {
+                            *slot = if manual { Some(def_val) } else { None };
+                            need_undo = true;
+                        }
+                        if let Some(v) = slot.as_mut() {
+                            if ui.add(egui::DragValue::new(v).range(0.0..=500.0).speed(1.0).suffix(" ms")).changed() {
+                                need_undo = true;
+                            }
+                        } else {
+                            ui.label(RichText::new(format!("auto ({def_val:.0} ms)")).monospace().size(9.5).color(theme_text_muted()));
+                        }
+                    });
+                }
             }
 
             let mut dyn_v = ref_note.dynamics;

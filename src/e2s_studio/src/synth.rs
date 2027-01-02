@@ -435,8 +435,14 @@ pub fn build_track_render_plans(
         note_start[k] = n_start;
         note_dur[k] = (n_end - n_start).max(40.0);
         let vel_scale = 2.0f32.powf(1.0 - note.velocity.clamp(0.0, 200.0) / 100.0);
-        raw_pre[k] = oto.preutterance.max(0.0) * vel_scale;
-        raw_ovr[k] = oto.overlap.max(0.0) * vel_scale;
+        raw_pre[k] = note
+            .preutter_override_ms
+            .map(|v| v.max(0.0))
+            .unwrap_or_else(|| oto.preutterance.max(0.0) * vel_scale);
+        raw_ovr[k] = note
+            .overlap_override_ms
+            .map(|v| v.max(0.0))
+            .unwrap_or_else(|| oto.overlap.max(0.0) * vel_scale);
     }
 
     for k in 0..m {
@@ -481,7 +487,10 @@ pub fn build_track_render_plans(
                 eff_ovr[k] = (raw_ovr[k] * factor).clamp(0.0, eff_pre[k] * 0.85);
             }
         }
-        stp_ms[k] = (raw_pre[k] - eff_pre[k]).max(0.0);
+        stp_ms[k] = track.notes[active_indices[k]]
+            .stp_override_ms
+            .map(|v| v.max(0.0))
+            .unwrap_or_else(|| (raw_pre[k] - eff_pre[k]).max(0.0));
     }
 
     let mut clip_start = vec![0.0f32; m];
