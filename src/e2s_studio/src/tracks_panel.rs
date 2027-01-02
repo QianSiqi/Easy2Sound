@@ -1317,48 +1317,39 @@ impl ArrangementState {
         // Inline ruler double-click BPM editor popover
         if let Some(mut edit) = self.bpm_edit {
             let screen = ui.ctx().screen_rect();
-            let pop_w = 210.0_f32;
-            let clamped = Pos2::new(
-                edit.pos.x.min((screen.right() - pop_w - 8.0).max(screen.left())),
-                (edit.pos.y + 14.0).min((screen.bottom() - 84.0).max(screen.top())),
-            );
             let bpb_i = project.beats_per_bar.max(1) as i64;
             let res_i = project.resolution.max(1);
             let bar_no = edit.tick / (res_i * bpb_i) + 1;
             let beat_no = (edit.tick / res_i) % bpb_i + 1;
             let exists_marker = edit.tick > 0 && project.tempo_map.iter().any(|e| e.tick == edit.tick);
+            let just_opened = edit.focus_req;
+            let pop_w = if exists_marker { 196.0_f32 } else { 168.0_f32 };
+            let clamped = Pos2::new(
+                edit.pos.x.min((screen.right() - pop_w - 8.0).max(screen.left())),
+                (edit.pos.y + 10.0).min((screen.bottom() - 34.0).max(screen.top())),
+            );
             let mut do_apply = false;
             let mut do_delete = false;
             let mut do_cancel = false;
 
-            egui::Area::new(egui::Id::new("arr_bpm_edit_popover"))
+            let area_resp = egui::Area::new(egui::Id::new("arr_bpm_edit_popover"))
                 .fixed_pos(clamped)
                 .order(egui::Order::Tooltip)
                 .show(ui.ctx(), |ui| {
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(34, 36, 40))
+                        .fill(theme_bg_panel())
                         .stroke(Stroke::new(1.0_f32, ACCENT_AMBER))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(egui::Margin::same(8))
+                        .corner_radius(CornerRadius::same(3))
+                        .inner_margin(egui::Margin::symmetric(6, 4))
                         .show(ui, |ui| {
-                            ui.set_min_width(pop_w - 16.0);
+                            ui.set_max_width(pop_w);
                             ui.horizontal(|ui| {
-                                let hdr = if edit.tick == 0 {
-                                    format!("{bar_no}:{beat_no} (Base)")
-                                } else {
-                                    format!("{bar_no}:{beat_no}")
-                                };
-                                ui.label(RichText::new(hdr).monospace().size(10.5).color(ACCENT_AMBER));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.add(egui::Button::new(RichText::new("×").size(11.0)).frame(false)).clicked() {
-                                        do_cancel = true;
-                                    }
-                                });
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("BPM").size(10.5).color(theme_text_secondary()));
-                                let dv = ui.add(
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let tip = if edit.tick == 0 { "Base BPM" } else { "BPM" };
+                                ui.label(RichText::new(format!("{bar_no}:{beat_no}")).monospace().size(9.5).color(ACCENT_AMBER))
+                                    .on_hover_text(tip);
+                                let dv = ui.add_sized(
+                                    [48.0, 18.0],
                                     egui::DragValue::new(&mut edit.draft_bpm)
                                         .range(30.0..=300.0)
                                         .speed(0.5)
@@ -1368,11 +1359,14 @@ impl ArrangementState {
                                     dv.request_focus();
                                     edit.focus_req = false;
                                 }
-                                if ui.add(egui::Button::new(RichText::new(tr(lang, "OK", "确定", "決定")).size(10.5)).min_size(Vec2::new(40.0, 20.0))).clicked() {
+                                if ui.add(egui::Button::new(RichText::new(tr(lang, "OK", "定", "可")).size(9.5)).min_size(Vec2::new(24.0, 18.0))).clicked() {
                                     do_apply = true;
                                 }
-                                if exists_marker && ui.add(egui::Button::new(RichText::new(tr(lang, "Del", "删", "削")).size(10.5).color(Color32::from_rgb(220, 128, 128))).min_size(Vec2::new(28.0, 20.0))).clicked() {
+                                if exists_marker && ui.add(egui::Button::new(RichText::new(tr(lang, "Del", "删", "削")).size(9.5).color(Color32::from_rgb(220, 128, 128))).min_size(Vec2::new(22.0, 18.0))).clicked() {
                                     do_delete = true;
+                                }
+                                if ui.add(egui::Button::new(RichText::new("×").size(10.5).color(theme_text_muted())).frame(false)).clicked() {
+                                    do_cancel = true;
                                 }
                             });
                         });
@@ -1382,6 +1376,13 @@ impl ArrangementState {
                 do_cancel = true;
             } else if ui.input(|i| i.key_pressed(Key::Enter)) {
                 do_apply = true;
+            }
+            let pop_rect = area_resp.response.rect;
+            if !just_opened
+                && ui.input(|i| i.pointer.primary_pressed())
+                && ui.input(|i| i.pointer.press_origin()).is_some_and(|p| !pop_rect.contains(p))
+            {
+                do_cancel = true;
             }
 
             if do_apply {
