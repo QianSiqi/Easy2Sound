@@ -3739,6 +3739,91 @@ impl StudioApp {
                 }
             });
 
+            if !multi {
+                let pt_count = self
+                    .project
+                    .active_track()
+                    .notes
+                    .iter()
+                    .find(|n| n.id == target_id)
+                    .map(|n| n.pitch_points.len())
+                    .unwrap_or(0);
+                let mut add_pt = false;
+                let mut del_pt: Option<usize> = None;
+                let mut changed_pt = false;
+                let hdr_lbl = format!("{} ({pt_count})", tr(l, "Control Points", "音高控制点", "制御点"));
+                egui::CollapsingHeader::new(RichText::new(hdr_lbl).size(10.5).color(theme_text_secondary()))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        if let Some(note) = self.project.active_track_mut().notes.iter_mut().find(|n| n.id == target_id) {
+                            let len = note.pitch_points.len();
+                            for (pi, pt) in note.pitch_points.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    if ui.add(egui::DragValue::new(&mut pt.x_ms).range(-400.0..=5000.0).speed(2.0).suffix("ms")).changed() {
+                                        changed_pt = true;
+                                    }
+                                    if ui.add(egui::DragValue::new(&mut pt.y_cents).range(-1200.0..=1200.0).speed(3.0).suffix("c")).changed() {
+                                        changed_pt = true;
+                                        if pi == 0 && pt.y_cents.abs() > 1.0 {
+                                            note.snap_first = false;
+                                        }
+                                    }
+                                    let shape_lbl = match pt.shape.as_str() {
+                                        "l" => "Lin",
+                                        "i" => "In",
+                                        "o" => "Out",
+                                        _ => "S",
+                                    };
+                                    egui::ComboBox::from_id_salt(("pt_shape", pi))
+                                        .selected_text(shape_lbl)
+                                        .width(42.0)
+                                        .show_ui(ui, |ui| {
+                                            for (code, lbl) in [("io", "S (io)"), ("i", "In (i)"), ("o", "Out (o)"), ("l", "Lin (l)")] {
+                                                if ui.selectable_label(pt.shape == code, lbl).clicked() && pt.shape != code {
+                                                    pt.shape = code.into();
+                                                    changed_pt = true;
+                                                }
+                                            }
+                                        });
+                                    if len > 2 && ui.small_button("×").clicked() {
+                                        del_pt = Some(pi);
+                                    }
+                                });
+                            }
+                            if ui.small_button(tr(l, "+ Point", "+ 添加控制点", "+ 点追加")).clicked() {
+                                add_pt = true;
+                            }
+                            if changed_pt {
+                                note.pitch_points.sort_by(|a, b| a.x_ms.total_cmp(&b.x_ms));
+                            }
+                        }
+                    });
+                if changed_pt || add_pt || del_pt.is_some() {
+                    need_undo = true;
+                }
+                if add_pt {
+                    if let Some(note) = self.project.active_track_mut().notes.iter_mut().find(|n| n.id == target_id) {
+                        let new_pt = if note.pitch_points.len() >= 2 {
+                            let a = &note.pitch_points[note.pitch_points.len() - 2];
+                            let b = &note.pitch_points[note.pitch_points.len() - 1];
+                            PitchPoint { x_ms: 0.5 * (a.x_ms + b.x_ms), y_cents: 0.5 * (a.y_cents + b.y_cents), shape: a.shape.clone() }
+                        } else {
+                            PitchPoint { x_ms: 60.0, y_cents: 0.0, shape: "io".into() }
+                        };
+                        note.pitch_points.push(new_pt);
+                        note.pitch_points.sort_by(|a, b| a.x_ms.total_cmp(&b.x_ms));
+                    }
+                }
+                if let Some(pi) = del_pt {
+                    if let Some(note) = self.project.active_track_mut().notes.iter_mut().find(|n| n.id == target_id) {
+                        if note.pitch_points.len() > 2 && pi < note.pitch_points.len() {
+                            note.pitch_points.remove(pi);
+                        }
+                    }
+                }
+            }
+
             if c_vs || c_ve || c_vf || c_vd || c_vfi || c_vfo || c_vsh || pitch_preset.is_some() {
                 need_undo = true;
                 let sel = &self.piano.selected;

@@ -114,6 +114,11 @@ enum DragKind {
         last_tick: i64,
         snapshot_pushed: bool,
     },
+    PitchPoint {
+        note_id: u64,
+        point_idx: usize,
+        snapshot_pushed: bool,
+    },
     BoxSelect {
         start: Pos2,
         cur: Pos2,
@@ -1037,6 +1042,57 @@ impl PianoRollState {
         }
         flush_phrase(&cp, &mut phrase_base, &mut phrase_total, &mut phrase_has_dev);
 
+        // ── Interactive pitch control point handles for a single selected note ──
+        let mut pitch_handles: Vec<(u64, usize, Pos2)> = Vec::new();
+        if self.selected.len() == 1 && matches!(self.tool, ToolMode::Select | ToolMode::PitchDraw) {
+            let sel_id = *self.selected.iter().next().unwrap();
+            if let Some(note) = project.active_track().notes.iter().find(|n| n.id == sel_id && !is_sil_note(n)) {
+                let local_bpm = project.bpm_at_tick(note.pos_tick);
+                let ms_to_t = local_bpm * res / 60000.0;
+                let y_center = midi_to_y(note.tone) + rh * 0.5;
+                let active_hp = match self.drag {
+                    Some(DragKind::PitchPoint { note_id, point_idx, .. }) if note_id == note.id => Some(point_idx),
+                    _ => None,
+                };
+                let cur_hover = ui.input(|i| i.pointer.hover_pos());
+                for (pi, pt) in note.pitch_points.iter().enumerate() {
+                    let pt_tick = note.pos_tick as f32 + pt.x_ms * ms_to_t;
+                    let hx = canvas_rect.left() + (pt_tick / res) * ppb - sx;
+                    let hy = y_center - (pt.y_cents / 100.0) * rh;
+                    let hp = Pos2::new(hx, hy);
+                    pitch_handles.push((note.id, pi, hp));
+                    if !canvas_rect.expand(12.0).contains(hp) {
+                        continue;
+                    }
+                    let is_act = active_hp == Some(pi);
+                    let is_hov = cur_hover.is_some_and(|p| p.distance(hp) <= 8.5);
+                    let rad = if is_act || is_hov { 6.2 } else { 4.8 };
+                    let fill = if is_act {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(245, 198, 92)
+                    };
+                    let diamond = vec![
+                        Pos2::new(hp.x, hp.y - rad),
+                        Pos2::new(hp.x + rad, hp.y),
+                        Pos2::new(hp.x, hp.y + rad),
+                        Pos2::new(hp.x - rad, hp.y),
+                    ];
+                    cp.add(egui::Shape::convex_polygon(diamond, fill, Stroke::new(1.2_f32, Color32::from_rgb(20, 22, 26))));
+                    if is_act {
+                        let lbl = format!("{:+.0}ms {:+.0}c", pt.x_ms, pt.y_cents);
+                        let tip = Rect::from_min_size(
+                            Pos2::new((hp.x + 10.0).min(canvas_rect.right() - 100.0), (hp.y - 22.0).max(canvas_rect.top() + 4.0)),
+                            Vec2::new(94.0, 17.0),
+                        );
+                        cp.rect_filled(tip, CornerRadius::same(3), Color32::from_rgb(22, 24, 28));
+                        cp.rect_stroke(tip, CornerRadius::same(3), Stroke::new(0.9_f32, Color32::from_rgb(245, 198, 92)), StrokeKind::Inside);
+                        cp.text(tip.center(), Align2::CENTER_CENTER, lbl, FontId::monospace(9.0), Color32::WHITE);
+                    }
+                }
+            }
+        }
+
         // ── Magnetic Snap Guide Line (visible during Move / Resize) ──
         if let Some(gt) = self.snap_guide_tick {
             let gx = tick_to_x(gt);
@@ -1556,7 +1612,16 @@ impl PianoRollState {
                         self.commit_inline_edit(project, &mut out);
                     }
 
-                    if let Some((nid, nr)) = note_rects.iter().rev().find(|(_, nr)| nr.contains(pos)).copied() {
+                    // Priority hit-test on pitch control point handles for single selected note
+                    if let Some(&(hnid, hidx, _)) = pitch_handles.iter().rev().find(|(_, _, hp)| hp.distance(pos) <= 9.0) {
+                        if is_drag_start {
+                            self.drag = Some(DragKind::PitchPoint {
+                                note_id: hnid,
+                                point_idx: hidx,
+                                snapshot_pushed: false,
+                            });
+                        }
+                    } else if let Some((nid, nr)) = note_rects.iter().rev().find(|(_, nr)| nr.contains(pos)).copied() {
                         if ctrl {
                             if !self.selected.insert(nid) {
                                 self.selected.remove(&nid);
@@ -1737,6 +1802,43 @@ impl PianoRollState {
                                 last_tick: cur_tick,
                                 snapshot_pushed: true,
                             });
+                        }
+                        DragKind::PitchPoint { note_id, point_idx, snapshot_pushed } if primary_drag && pos.x.is_finite() && pos.y.is_finite() => {
+                            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                            let note_bpm = project
+                                .active_track()
+                                .notes
+                                .iter()
+                                .find(|n| n.id == note_id)
+                                .map(|n| project.bpm_at_tick(n.pos_tick))
+                                .unwrap_or(bpm);
+                            let t_to_ms = 60000.0 / (note_bpm.max(20.0) * res);
+                            if let Some(n) = project.active_track_mut().notes.iter_mut().find(|n| n.id == note_id) {
+                                if let Some(pt) = n.pitch_points.get_mut(point_idx) {
+                                    let note_dur_ms = (n.dur_tick as f32 * t_to_ms).max(40.0);
+                                    let rel_tick = ((pos.x - canvas_rect.left() + sx) / ppb) * res - n.pos_tick as f32;
+                                    let next_x = (rel_tick * t_to_ms).clamp(-400.0, note_dur_ms + 400.0);
+                                    let y_center = midi_to_y(n.tone) + rh * 0.5;
+                                    let mut next_y = ((y_center - pos.y) / rh * 100.0).clamp(-1200.0, 1200.0);
+                                    if !alt && next_y.abs() <= 8.0 {
+                                        next_y = 0.0;
+                                    }
+                                    if !snapshot_pushed {
+                                        out.push_undo = true;
+                                        self.drag = Some(DragKind::PitchPoint {
+                                            note_id,
+                                            point_idx,
+                                            snapshot_pushed: true,
+                                        });
+                                    }
+                                    pt.x_ms = next_x;
+                                    pt.y_cents = next_y;
+                                    if point_idx == 0 && next_y.abs() > 1.0 {
+                                        n.snap_first = false;
+                                    }
+                                    out.edited = true;
+                                }
+                            }
                         }
                         DragKind::Scrub if primary_drag => {
                             let tick = x_to_tick(pos.x).max(0);
@@ -1977,6 +2079,11 @@ impl PianoRollState {
             if resp.drag_stopped() || (!primary_drag && !secondary_drag) {
                 if matches!(drag_state, DragKind::Move { .. } | DragKind::ResizeStart { .. }) {
                     project.sort_active_notes();
+                }
+                if let DragKind::PitchPoint { note_id, .. } = drag_state {
+                    if let Some(n) = project.active_track_mut().notes.iter_mut().find(|n| n.id == note_id) {
+                        n.pitch_points.sort_by(|a, b| a.x_ms.total_cmp(&b.x_ms));
+                    }
                 }
                 if matches!(drag_state, DragKind::BoxSelect { .. }) {
                     self.box_base_selected.clear();
