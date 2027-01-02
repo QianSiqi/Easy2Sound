@@ -34,8 +34,9 @@ use crate::synth::{
 };
 use crate::synth::AUDIO_TRACK_KEY_BIT;
 use crate::tracks_panel::{ArrTool, ArrangementState};
+use crate::update::{self, AppRelease};
 use crate::theme::*;
-use crate::voicebank::{default_voicebank_dirs, scan_voicebanks, Voicebank, VoicebankSummary};
+use crate::voicebank::{default_voicebank_dirs, read_voicebank_yaml, scan_voicebanks, Voicebank, VoicebankSummary};
 
 const ACCENT_AMBER: Color32 = Color32::from_rgb(214, 152, 74); // analog ochre (pitch curve)
 const ACCENT_SAGE: Color32 = Color32::from_rgb(96, 154, 122);
@@ -52,6 +53,20 @@ enum InspectorTab {
 enum EngineLoadMsg {
     Ready(Arc<Engine>),
     Failed(String),
+}
+
+fn spawn_engine_load(vocoder_path: Option<PathBuf>, ctx: &egui::Context) -> Receiver<EngineLoadMsg> {
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let result = Engine::init_with_vocoder(None, vocoder_path.as_deref());
+        let _ = tx.send(match result {
+            Ok(engine) => EngineLoadMsg::Ready(engine),
+            Err(error) => EngineLoadMsg::Failed(error),
+        });
+        ctx.request_repaint();
+    });
+    rx
 }
 
 
@@ -91,6 +106,11 @@ struct PluginFinished {
     track_idx: usize,
     note_ids: Vec<u64>,
     result: Result<Vec<Note>, String>,
+}
+
+enum VoicebankInstallEvent {
+    Progress(u64, u64, String),
+    Finished(Result<PathBuf, String>),
 }
 
 pub struct StudioApp {
@@ -155,8 +175,27 @@ pub struct StudioApp {
     vocoder_offer: bool,
     vocoder_source: usize,
     vocoder_download_rx: Option<Receiver<Result<PathBuf, String>>>,
+    vocoder_download_manual: bool,
+    vocoder_update_rx: Option<Receiver<Result<Option<install::VocoderRelease>, String>>>,
+    vocoder_update: Option<install::VocoderRelease>,
+    vocoder_manual_open: bool,
+    vocoder_versions_rx: Option<Receiver<Result<Vec<install::VocoderRelease>, String>>>,
+    vocoder_versions: Vec<install::VocoderRelease>,
+    vocoder_versions_error: Option<String>,
+    vocoder_selected_version: usize,
+    vocoder_download_dir: PathBuf,
+    app_update_check_rx: Option<Receiver<Result<Option<AppRelease>, String>>>,
+    app_update: Option<AppRelease>,
+    app_update_download_rx: Option<Receiver<Result<PathBuf, String>>>,
+    app_update_source: usize,
+    skip_app_updates: bool,
     voicebank_archive: Option<PathBuf>,
-    voicebank_install_rx: Option<Receiver<Result<PathBuf, String>>>,
+    archive_voicebank_name: String,
+    archive_avatar: String,
+    archive_portrait: String,
+    archive_images: Vec<String>,
+    voicebank_install_rx: Option<Receiver<VoicebankInstallEvent>>,
+    voicebank_install_progress: Option<(u64, u64, String)>,
     archive_name_encoding: TextEncoding,
     archive_content_encoding: TextEncoding,
     phonemer_path: Option<PathBuf>,
@@ -679,7 +718,9 @@ fn discover_acoustic_models() -> Vec<(String, PathBuf)> {
             if !has_meta || models.iter().any(|(_, existing)| existing == &path) {
                 continue;
             }
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Acoustic model".into());
+            let fallback_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Acoustic model".into());
+            let (configured_name, _, _) = read_voicebank_yaml(&path);
+            let name = configured_name.unwrap_or(fallback_name);
             models.push((name, path));
         }
     }
@@ -715,7 +756,11 @@ fn discover_phonemers() -> Vec<PathBuf> {
         let Ok(entries) = std::fs::read_dir(phonemer_dir) else { continue; };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            if path.is_file() && (if cfg!(windows) {
+                path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            } else {
+                path.extension().is_none()
+            })
                 && !found.contains(&path)
             {
                 found.push(path);
@@ -728,9 +773,12 @@ fn discover_phonemers() -> Vec<PathBuf> {
 
 fn default_phonemer_path() -> Option<PathBuf> {
     let phonemers = discover_phonemers();
-    ["jp-ddy-ysq.exe", "ipa-ysq.exe", "english_dict_lookup.exe", "ch-ddy-ysq.exe"]
+    ["jp-ddy-ysq", "ipa-ysq", "english_dict_lookup", "ch-ddy-ysq"]
         .iter()
-        .find_map(|name| phonemers.iter().find(|path| path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name))).cloned())
+        .find_map(|name| {
+            let filename = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+            phonemers.iter().find(|path| path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(&filename))).cloned()
+        })
 }
 
 fn executable_cache_file(prefix: &str) -> Result<PathBuf, String> {
@@ -958,6 +1006,12 @@ impl StudioApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_cjk_fonts(&cc.egui_ctx);
         let prefs = load_prefs();
+        let app_update_check_rx = if prefs.skip_app_updates { None } else {
+            let (tx, rx) = mpsc::channel();
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || { let _ = tx.send(update::check()); ctx.request_repaint(); });
+            Some(rx)
+        };
         apply_studio_theme(&cc.egui_ctx, prefs.theme.eq_ignore_ascii_case("light"), prefs.accent_rgb);
         let acoustic_models = discover_acoustic_models();
         let preferred_model = prefs.acoustic_model_dir.as_deref().map(PathBuf::from)
@@ -969,11 +1023,22 @@ impl StudioApp {
         let default_vocoder = prefs.vocoder_path.as_deref().map(PathBuf::from)
             .filter(|path| path.is_file())
             .or_else(default_vocoder_path);
+        let vocoder_update_rx = default_vocoder.as_ref().map(|path| {
+            let (tx, rx) = mpsc::channel();
+            let path = path.clone();
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(install::check_vocoder_update(&path));
+                ctx.request_repaint();
+            });
+            rx
+        });
         let default_phonemer = prefs.phonemer_path.as_deref().map(PathBuf::from)
             .filter(|path| path.is_file())
             .or_else(default_phonemer_path);
 
         let mut project = Project::empty();
+        project.active_track_mut().name = format!("{} 1", tr(prefs.lang, "Track"));
         let voicebank_dirs = default_voicebank_dirs();
         let voicebanks = scan_voicebanks(&voicebank_dirs);
         let mut loaded_vbs: HashMap<PathBuf, Arc<Voicebank>> = HashMap::new();
@@ -996,22 +1061,7 @@ impl StudioApp {
             }
         }
 
-        let (tx, rx) = mpsc::channel();
-        let ctx_clone = cc.egui_ctx.clone();
-        std::thread::Builder::new()
-            .name("e2s-engine-loader".into())
-            .spawn(move || {
-                match Engine::init(None) {
-                    Ok(eng) => {
-                        let _ = tx.send(EngineLoadMsg::Ready(eng));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(EngineLoadMsg::Failed(e));
-                    }
-                }
-                ctx_clone.request_repaint();
-            })
-            .ok();
+        let rx = spawn_engine_load(default_vocoder.clone(), &cc.egui_ctx);
 
         let mut piano = PianoRollState::default();
         piano.center_on_notes(&project);
@@ -1074,8 +1124,27 @@ impl StudioApp {
             vocoder_offer: default_vocoder.is_none(),
             vocoder_source: 0,
             vocoder_download_rx: None,
+            vocoder_download_manual: false,
+            vocoder_update_rx,
+            vocoder_update: None,
+            vocoder_manual_open: false,
+            vocoder_versions_rx: None,
+            vocoder_versions: Vec::new(),
+            vocoder_versions_error: None,
+            vocoder_selected_version: 0,
+            vocoder_download_dir: install::user_data_dir(),
+            app_update_check_rx,
+            app_update: None,
+            app_update_download_rx: None,
+            app_update_source: 0,
+            skip_app_updates: prefs.skip_app_updates,
             voicebank_archive: None,
+            archive_voicebank_name: String::new(),
+            archive_avatar: String::new(),
+            archive_portrait: String::new(),
+            archive_images: Vec::new(),
             voicebank_install_rx: None,
+            voicebank_install_progress: None,
             archive_name_encoding: TextEncoding::Utf8,
             archive_content_encoding: TextEncoding::Utf8,
             phonemer_path: default_phonemer,
@@ -1755,6 +1824,7 @@ impl StudioApp {
             phonemer_path: self.phonemer_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
             theme: if self.theme_light { "light".into() } else { "dark".into() },
             accent_rgb: self.accent_rgb,
+            skip_app_updates: self.skip_app_updates,
         });
     }
 
@@ -1848,13 +1918,15 @@ impl StudioApp {
         }
     }
 
-    fn sync_portrait(&mut self, ctx: &egui::Context, active_vb: Option<&Arc<Voicebank>>) {
+    fn sync_portrait(&mut self, ctx: &egui::Context, active_vb: Option<&Arc<Voicebank>>, active_ai_dir: Option<&Path>) {
         let target: Option<PathBuf> = if !self.show_portrait {
             None
         } else if let Some(p) = &self.custom_portrait_path {
             if p.is_file() { Some(p.clone()) } else { None }
         } else {
-            active_vb.and_then(|vb| vb.portrait_path.clone())
+            active_vb.and_then(|vb| vb.portrait_path.clone()).or_else(|| {
+                active_ai_dir.and_then(|dir| read_voicebank_yaml(dir).2)
+            })
         };
         let Some(path) = target else {
             self.portrait_tex = None;
@@ -2144,9 +2216,24 @@ impl StudioApp {
     }
 
     fn show_install_dialogs(&mut self, ctx: &egui::Context) {
-        let voicebank_finished = self.voicebank_install_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(result) = self.vocoder_versions_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.vocoder_versions_rx = None;
+            match result {
+                Ok(versions) => { self.vocoder_versions = versions; self.vocoder_selected_version = 0; self.vocoder_versions_error = None; }
+                Err(error) => self.vocoder_versions_error = Some(error),
+            }
+        }
+        let voicebank_events: Vec<_> = self.voicebank_install_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        let mut voicebank_finished = None;
+        for event in voicebank_events {
+            match event {
+                VoicebankInstallEvent::Progress(done, total, file) => self.voicebank_install_progress = Some((done, total, file)),
+                VoicebankInstallEvent::Finished(result) => voicebank_finished = Some(result),
+            }
+        }
         if let Some(result) = voicebank_finished {
             self.voicebank_install_rx = None;
+            self.voicebank_install_progress = None;
             match result {
                 Ok(path) => {
                     if let Some(root) = path.parent() {
@@ -2159,12 +2246,38 @@ impl StudioApp {
                 Err(error) => self.status_msg = format!("声库安装失败：{error}"),
             }
         }
+        if let Some((done, total, file)) = &self.voicebank_install_progress {
+            egui::Window::new("正在安装声库").collapsible(false).resizable(false).show(ctx, |ui| {
+                let fraction = if *total == 0 { 0.0 } else { (*done as f32 / *total as f32).clamp(0.0, 1.0) };
+                ui.label(file);
+                ui.add(egui::ProgressBar::new(fraction).desired_width(320.0).show_percentage());
+                ui.label(format!("{:.1} / {:.1} MB", *done as f64 / 1_048_576.0, *total as f64 / 1_048_576.0));
+            });
+        }
         let finished = self.vocoder_download_rx.as_ref().and_then(|rx| rx.try_recv().ok());
         if let Some(result) = finished {
             self.vocoder_download_rx = None;
             match result {
-                Ok(path) => { self.vocoder_path = Some(path); self.save_ui_prefs(); self.status_msg = "HiFi-GAN 已安装".into(); }
-                Err(error) => { self.status_msg = format!("HiFi-GAN 下载失败：{error}"); self.vocoder_offer = true; }
+                Ok(path) => {
+                    self.vocoder_path = Some(path);
+                    self.vocoder_update = None;
+                    self.save_ui_prefs();
+                    self.reload_engine(ctx);
+                    self.status_msg = "HiFi-GAN 已安装，正在重新加载引擎".into();
+                }
+                Err(error) => {
+                    self.status_msg = format!("HiFi-GAN 下载失败：{error}");
+                    if self.vocoder_download_manual { self.vocoder_manual_open = true; }
+                    else { self.vocoder_offer = true; }
+                }
+            }
+        }
+        if let Some(result) = self.vocoder_update_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.vocoder_update_rx = None;
+            if let Ok(Some(release)) = result {
+                self.status_msg = format!("发现 HiFi-GAN 模型更新：{}", release.version);
+                self.vocoder_update = Some(release);
+                self.vocoder_offer = true;
             }
         }
         if self.vocoder_offer {
@@ -2172,24 +2285,95 @@ impl StudioApp {
             let mut start = false;
             let mut dismiss = false;
             egui::Window::new("安装 HiFi-GAN 声码器").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
-                ui.label("没有找到 HiFi-GAN ONNX 模型。AI 渲染需要下载约 60 MB 的模型文件。请选择下载来源：");
+                if let Some(release) = &self.vocoder_update {
+                    ui.label(format!("检测到 HiFi-GAN 新版本 {}。当前模型可以继续使用；请选择下载来源：", release.version));
+                } else {
+                    ui.label("没有找到 HiFi-GAN ONNX 模型。AI 渲染需要下载约 60 MB 的模型文件。请选择下载来源：");
+                }
                 ui.label("模型由 OpenVPI 发布，许可：CC BY-NC-SA 4.0。");
                 for (idx, label) in ["GitHub 原站", "fastgit.cc", "gh.dpic.top"].iter().enumerate() {
                     ui.radio_value(&mut self.vocoder_source, idx, *label);
                 }
-                if ui.button("下载并安装").clicked() { start = true; }
-                if ui.button("稍后手动选择模型").clicked() { dismiss = true; }
+                if ui.button(if self.vocoder_update.is_some() { "下载更新" } else { "下载并安装" }).clicked() { start = true; }
+                if ui.button(if self.vocoder_update.is_some() { "稍后更新" } else { "稍后手动选择模型" }).clicked() { dismiss = true; }
             });
             self.vocoder_offer = open && !dismiss;
+            if !self.vocoder_offer && !start { self.vocoder_update = None; }
             if start {
                 self.vocoder_offer = false;
                 let mirror = ["GitHub", "fastgit.cc", "gh.dpic.top"][self.vocoder_source].to_owned();
+                let release = self.vocoder_update.clone();
                 let (tx, rx) = mpsc::channel();
                 self.vocoder_download_rx = Some(rx);
+                self.vocoder_download_manual = false;
                 self.status_msg = format!("正在从 {mirror} 下载 HiFi-GAN…");
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
-                    let result = install::download_vocoder(&install::user_data_dir(), &mirror);
+                    let result = if let Some(release) = release {
+                        install::download_vocoder_release(&install::user_data_dir(), &mirror, &release)
+                    } else {
+                        install::download_vocoder(&install::user_data_dir(), &mirror)
+                    };
+                    let _ = tx.send(result);
+                    ctx.request_repaint();
+                });
+            }
+        }
+        if self.vocoder_manual_open {
+            let mut open = true;
+            let mut start = false;
+            let mut retry = false;
+            egui::Window::new("下载 HiFi-GAN 模型").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+                if self.vocoder_versions_rx.is_some() {
+                    ui.horizontal(|ui| { ui.spinner(); ui.label("正在读取官方模型版本…"); });
+                } else if let Some(error) = &self.vocoder_versions_error {
+                    ui.label(format!("版本列表读取失败：{error}"));
+                    if ui.button("重试").clicked() { retry = true; }
+                } else if self.vocoder_versions.is_empty() {
+                    ui.label("官方发布列表中没有可安装的 ONNX 模型。");
+                } else {
+                    ui.label("模型版本");
+                    egui::ComboBox::from_id_salt("manual_vocoder_version")
+                        .selected_text(&self.vocoder_versions[self.vocoder_selected_version.min(self.vocoder_versions.len() - 1)].version)
+                        .show_ui(ui, |ui| {
+                            for (idx, release) in self.vocoder_versions.iter().enumerate() {
+                                ui.selectable_value(&mut self.vocoder_selected_version, idx, &release.version);
+                            }
+                        });
+                    ui.label("下载来源");
+                    for (idx, label) in ["GitHub 原站", "fastgit.cc", "gh.dpic.top"].iter().enumerate() {
+                        ui.radio_value(&mut self.vocoder_source, idx, *label);
+                    }
+                    ui.label("保存目录（模型将放入该目录下的版本文件夹）");
+                    ui.horizontal(|ui| {
+                        ui.label(self.vocoder_download_dir.display().to_string());
+                        if ui.button("选择目录…").clicked() {
+                            if let Some(dir) = rfd::FileDialog::new().set_directory(&self.vocoder_download_dir).pick_folder() {
+                                self.vocoder_download_dir = dir;
+                            }
+                        }
+                    });
+                    ui.label("模型由 OpenVPI 发布，许可：CC BY-NC-SA 4.0。");
+                    if ui.add_enabled(self.vocoder_download_rx.is_none(), egui::Button::new("下载并加载")).clicked() { start = true; }
+                }
+            });
+            self.vocoder_manual_open = open;
+            if retry {
+                self.vocoder_versions_error = None;
+                self.fetch_vocoder_versions(ctx);
+            }
+            if start {
+                let release = self.vocoder_versions[self.vocoder_selected_version].clone();
+                let dir = self.vocoder_download_dir.clone();
+                let mirror = ["GitHub", "fastgit.cc", "gh.dpic.top"][self.vocoder_source].to_owned();
+                let (tx, rx) = mpsc::channel();
+                self.vocoder_download_rx = Some(rx);
+                self.vocoder_download_manual = true;
+                self.vocoder_manual_open = false;
+                self.status_msg = format!("正在下载 HiFi-GAN {}…", release.version);
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let result = install::download_vocoder_release(&dir, &mirror, &release);
                     let _ = tx.send(result);
                     ctx.request_repaint();
                 });
@@ -2200,6 +2384,8 @@ impl StudioApp {
             let mut install_now = false;
             egui::Window::new("安装声库压缩包").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
                 ui.label(archive.file_name().unwrap_or_default().to_string_lossy());
+                ui.label("声库名称");
+                ui.text_edit_singleline(&mut self.archive_voicebank_name);
                 ui.label("文件名编码");
                 egui::ComboBox::from_id_salt("archive_name_encoding").selected_text(self.archive_name_encoding.label()).show_ui(ui, |ui| {
                     for encoding in TextEncoding::ALL { ui.selectable_value(&mut self.archive_name_encoding, encoding, encoding.label()); }
@@ -2208,6 +2394,17 @@ impl StudioApp {
                 egui::ComboBox::from_id_salt("archive_content_encoding").selected_text(self.archive_content_encoding.label()).show_ui(ui, |ui| {
                     for encoding in TextEncoding::ALL { ui.selectable_value(&mut self.archive_content_encoding, encoding, encoding.label()); }
                 });
+                ui.label("声库头像");
+                egui::ComboBox::from_id_salt("archive_avatar_image").selected_text(if self.archive_avatar.is_empty() { "自动 / 不指定" } else { &self.archive_avatar }).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.archive_avatar, String::new(), "自动 / 不指定");
+                    for image in &self.archive_images { ui.selectable_value(&mut self.archive_avatar, image.clone(), image); }
+                });
+                ui.label("声库立绘");
+                egui::ComboBox::from_id_salt("archive_portrait_image").selected_text(if self.archive_portrait.is_empty() { "自动 / 不指定" } else { &self.archive_portrait }).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.archive_portrait, String::new(), "自动 / 不指定");
+                    for image in &self.archive_images { ui.selectable_value(&mut self.archive_portrait, image.clone(), image); }
+                });
+                if ui.button("重新扫描图片").clicked() { self.archive_images = install::archive_images(&archive, self.archive_name_encoding); }
                 match install::inspect_voicebank(&archive, self.archive_name_encoding) {
                     Ok(format) => { ui.label(format!("识别格式：{format}")); if ui.button("安装声库").clicked() { install_now = true; } }
                     Err(error) => { ui.label(format!("无法识别：{error}")); }
@@ -2218,20 +2415,55 @@ impl StudioApp {
                 self.voicebank_archive = None;
                 let names = self.archive_name_encoding;
                 let content = self.archive_content_encoding;
+                let voicebank_name = if self.archive_voicebank_name.trim().is_empty() {
+                    archive.file_stem().and_then(|s| s.to_str()).unwrap_or("Voicebank").to_owned()
+                } else { self.archive_voicebank_name.trim().to_owned() };
+                let avatar = self.archive_avatar.clone();
+                let portrait = self.archive_portrait.clone();
                 let (tx, rx) = mpsc::channel();
                 self.voicebank_install_rx = Some(rx);
+                self.voicebank_install_progress = Some((0, 0, "准备安装".into()));
                 self.status_msg = format!("正在安装声库：{}", archive.display());
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
-                    let result = install::install_voicebank(&archive, &install::user_data_dir(), names, content);
-                    let _ = tx.send(result);
+                    let result = install::install_voicebank(&archive, &install::user_data_dir(), names, content, &voicebank_name, &avatar, &portrait, |done, total, file| {
+                        let _ = tx.send(VoicebankInstallEvent::Progress(done, total, file.to_owned()));
+                        ctx.request_repaint();
+                    });
+                    let _ = tx.send(VoicebankInstallEvent::Finished(result));
                     ctx.request_repaint();
                 });
             }
         }
     }
 
+    fn reload_engine(&mut self, ctx: &egui::Context) {
+        self.engine_error = None;
+        self.engine_rx = Some(spawn_engine_load(self.vocoder_path.clone(), ctx));
+    }
+
+    fn fetch_vocoder_versions(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        self.vocoder_versions_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(install::list_vocoder_releases());
+            ctx.request_repaint();
+        });
+    }
+
     fn poll_async(&mut self, ctx: &egui::Context) {
+        if let Some(result) = self.app_update_check_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.app_update_check_rx = None;
+            if let Ok(Some(release)) = result { self.app_update = Some(release); }
+        }
+        if let Some(result) = self.app_update_download_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.app_update_download_rx = None;
+            match result {
+                Ok(_) => { self.allow_close_without_save = true; ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+                Err(error) => self.status_msg = format!("应用更新失败: {error}"),
+            }
+        }
         let plugin_events: Vec<PluginFinished> = self.plugin_rx.as_ref()
             .map(|rx| rx.try_iter().collect())
             .unwrap_or_default();
@@ -2814,8 +3046,8 @@ impl StudioApp {
                     ui.add_space(2.0);
 
                     let l = self.lang;
-                    ui.menu_button(tr(l, "File", "文件", "ファイル"), |ui| {
-                        if ui.button(tr(l, "New Project", "新建工程", "新規プロジェクト")).clicked() {
+                    ui.menu_button(tr(l, "File"), |ui| {
+                        if ui.button(tr(l, "New Project")).clicked() {
                             self.push_undo();
                             self.project = Project::empty();
                             self.saved_project = None;
@@ -2824,7 +3056,7 @@ impl StudioApp {
                             self.status_msg = "New project".into();
                             ui.close_menu();
                         }
-                        if ui.button(tr(l, "Load Demo", "载入示例", "デモ読込")).clicked() {
+                        if ui.button(tr(l, "Load Demo")).clicked() {
                             self.push_undo();
                             self.project = Project::demo_melody();
                             self.saved_project = None;
@@ -2835,16 +3067,16 @@ impl StudioApp {
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button(tr(l, "Save  Ctrl+S", "保存  Ctrl+S", "保存  Ctrl+S")).clicked() {
+                        if ui.button(tr(l, "Save  Ctrl+S")).clicked() {
                             self.save_project();
                             ui.close_menu();
                         }
-                        if ui.button(tr(l, "Save As...", "另存为...", "名前を付けて保存...")).clicked() {
+                        if ui.button(tr(l, "Save As...")).clicked() {
                             self.save_project_as();
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button(tr(l, "Open Score...", "打开乐谱...", "楽譜を開く...")).clicked() {
+                        if ui.button(tr(l, "Open Score...")).clicked() {
                             if let Some(p) = rfd::FileDialog::new()
                                 .add_filter("Scores", &["e2s", "mue2s", "ust", "mid", "midi"])
                                 .pick_file()
@@ -2853,7 +3085,7 @@ impl StudioApp {
                             }
                             ui.close_menu();
                         }
-                        if ui.button(tr(l, "Import Score...", "导入乐谱...", "楽譜を読み込む...")).clicked() {
+                        if ui.button(tr(l, "Import Score...")).clicked() {
                             if let Some(p) = rfd::FileDialog::new()
                                 .add_filter("Scores", &["e2s", "mue2s", "ust", "mid", "midi"])
                                 .pick_file()
@@ -2862,11 +3094,11 @@ impl StudioApp {
                             }
                             ui.close_menu();
                         }
-                        if ui.button(tr(l, "Import Audio (BGM)...", "导入伴奏音频...", "伴奏オーディオ読込...")).clicked() {
+                        if ui.button(tr(l, "Import Audio (BGM)...")).clicked() {
                             self.import_audio_dialog(ctx);
                             ui.close_menu();
                         }
-                        if ui.button(tr(l, "Export WAV...", "导出 WAV...", "WAV 出力...")).clicked() {
+                        if ui.button(tr(l, "Export WAV...")).clicked() {
                             if let Some(p) = rfd::FileDialog::new()
                                 .set_file_name(format!("{}.wav", self.project.name))
                                 .add_filter("WAV Audio", &["wav"])
@@ -2879,10 +3111,10 @@ impl StudioApp {
                         ui.separator();
                     });
 
-                    ui.menu_button(tr(l, "Plugins", "插件", "プラグイン"), |ui| {
+                    ui.menu_button(tr(l, "Plugins"), |ui| {
                         let plugins = self.plugins.clone();
                         if plugins.is_empty() {
-                            ui.label(tr(l, "No plugins configured", "尚未配置插件", "プラグイン未設定"));
+                            ui.label(tr(l, "No plugins configured"));
                         }
                         for plugin in plugins {
                             if ui.button(&plugin.name).clicked() {
@@ -2891,7 +3123,7 @@ impl StudioApp {
                             }
                         }
                         ui.separator();
-                        if ui.button(tr(l, "Reload plugin list", "重新加载插件列表", "一覧を再読み込み")).clicked() {
+                        if ui.button(tr(l, "Reload plugin list")).clicked() {
                             match load_plugins() {
                                 Ok(plugins) => {
                                     self.plugins = plugins;
@@ -2906,25 +3138,25 @@ impl StudioApp {
                         }
                     });
 
-                    ui.menu_button(tr(l, "Edit", "编辑", "編集"), |ui| {
-                        if ui.add_enabled(!self.undo_stack.is_empty(), egui::Button::new(tr(l, "Undo  Ctrl+Z", "撤销  Ctrl+Z", "元に戻す  Ctrl+Z"))).clicked() {
+                    ui.menu_button(tr(l, "Edit"), |ui| {
+                        if ui.add_enabled(!self.undo_stack.is_empty(), egui::Button::new(tr(l, "Undo  Ctrl+Z"))).clicked() {
                             self.undo();
                             ui.close_menu();
                         }
-                        if ui.add_enabled(!self.redo_stack.is_empty(), egui::Button::new(tr(l, "Redo  Ctrl+Y", "重做  Ctrl+Y", "やり直し  Ctrl+Y"))).clicked() {
+                        if ui.add_enabled(!self.redo_stack.is_empty(), egui::Button::new(tr(l, "Redo  Ctrl+Y"))).clicked() {
                             self.redo();
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button(tr(l, "Select All", "全选", "すべて選択")).clicked() {
+                        if ui.button(tr(l, "Select All")).clicked() {
                             self.piano.selected = self.project.active_track().notes.iter().filter(|n| !is_sil_note(n)).map(|n| n.id).collect();
                             ui.close_menu();
                         }
-                        if ui.add_enabled(!self.piano.selected.is_empty(), egui::Button::new(tr(l, "Deselect", "取消选择", "選択解除"))).clicked() {
+                        if ui.add_enabled(!self.piano.selected.is_empty(), egui::Button::new(tr(l, "Deselect"))).clicked() {
                             self.piano.selected.clear();
                             ui.close_menu();
                         }
-                        if ui.add_enabled(!self.piano.selected.is_empty(), egui::Button::new(tr(l, "Delete Sel", "删除选中", "選択削除"))).clicked() {
+                        if ui.add_enabled(!self.piano.selected.is_empty(), egui::Button::new(tr(l, "Delete Sel"))).clicked() {
                             self.push_undo();
                             let sel = self.piano.selected.clone();
                             self.project.active_track_mut().notes.retain(|n| !sel.contains(&n.id));
@@ -2934,20 +3166,20 @@ impl StudioApp {
                         }
                     });
 
-                    ui.menu_button(tr(l, "View", "视图", "表示"), |ui| {
-                        ui.checkbox(&mut self.show_arrangement, tr(l, "Tracks", "音轨栏", "トラック"));
-                        ui.checkbox(&mut self.show_param_lane, tr(l, "Param Lane", "参数栏", "パラメータ"));
-                        ui.checkbox(&mut self.piano.show_wave_overlay, tr(l, "Waveform", "背景波形", "背景波形"));
-                        ui.menu_button(tr(l, "Portrait", "立绘背景", "立ち絵背景"), |ui| {
-                            if ui.checkbox(&mut self.show_portrait, tr(l, "Show Portrait", "显示立绘", "立ち絵を表示")).changed() {
+                    ui.menu_button(tr(l, "View"), |ui| {
+                        ui.checkbox(&mut self.show_arrangement, tr(l, "Tracks"));
+                        ui.checkbox(&mut self.show_param_lane, tr(l, "Param Lane"));
+                        ui.checkbox(&mut self.piano.show_wave_overlay, tr(l, "Waveform"));
+                        ui.menu_button(tr(l, "Portrait"), |ui| {
+                            if ui.checkbox(&mut self.show_portrait, tr(l, "Show Portrait")).changed() {
                                 self.save_ui_prefs();
                             }
-                            if ui.button(tr(l, "Choose Image...", "选择图片...", "画像を選択...")).clicked() {
+                            if ui.button(tr(l, "Choose Image...")).clicked() {
                                 self.pick_custom_portrait();
                                 ui.close_menu();
                             }
                             let has_custom = self.custom_portrait_path.is_some();
-                            if ui.add_enabled(has_custom, egui::Button::new(tr(l, "Use Voicebank Auto", "跟随声库立绘", "音源の立ち絵を使う"))).clicked() {
+                            if ui.add_enabled(has_custom, egui::Button::new(tr(l, "Use Voicebank Auto"))).clicked() {
                                 self.custom_portrait_path = None;
                                 self.portrait_loaded_path = None;
                                 self.save_ui_prefs();
@@ -2955,22 +3187,22 @@ impl StudioApp {
                             }
                             ui.separator();
                             let mut op_pct = self.portrait_opacity * 100.0;
-                            if ui.add(egui::Slider::new(&mut op_pct, 5.0..=85.0).text(tr(l, "Opacity", "透明度", "不透明度")).suffix("%").fixed_decimals(0)).changed() {
+                            if ui.add(egui::Slider::new(&mut op_pct, 5.0..=85.0).text(tr(l, "Opacity")).suffix("%").fixed_decimals(0)).changed() {
                                 self.portrait_opacity = op_pct / 100.0;
                                 self.save_ui_prefs();
                             }
                             let mut sc_pct = self.portrait_scale * 100.0;
-                            if ui.add(egui::Slider::new(&mut sc_pct, 40.0..=150.0).text(tr(l, "Scale", "缩放", "倍率")).suffix("%").fixed_decimals(0)).changed() {
+                            if ui.add(egui::Slider::new(&mut sc_pct, 40.0..=150.0).text(tr(l, "Scale")).suffix("%").fixed_decimals(0)).changed() {
                                 self.portrait_scale = sc_pct / 100.0;
                                 self.save_ui_prefs();
                             }
                         });
-                        ui.menu_button(tr(l, "Cards", "侧边卡片", "カード"), |ui| {
+                        ui.menu_button(tr(l, "Cards"), |ui| {
                             for (idx, tab, lbl) in [
-                                (3usize, InspectorTab::Voices, tr(l, "Voices", "声库", "音源")),
-                                (0, InspectorTab::Dsp, tr(l, "DSP", "调音", "DSP")),
-                                (1, InspectorTab::Note, tr(l, "Note", "音符", "ノート")),
-                                (2, InspectorTab::Sys, tr(l, "Sys", "系统", "設定")),
+                                (3usize, InspectorTab::Voices, tr(l, "Voices")),
+                                (0, InspectorTab::Dsp, tr(l, "DSP")),
+                                (1, InspectorTab::Note, tr(l, "Note")),
+                                (2, InspectorTab::Sys, tr(l, "Sys")),
                             ] {
                                 let mut on = self.open_cards[idx];
                                 if ui.checkbox(&mut on, lbl).changed() {
@@ -2985,21 +3217,21 @@ impl StudioApp {
                                 }
                             }
                         });
-                        ui.menu_button(tr(l, "Appearance", "外观", "外観"), |ui| {
+                        ui.menu_button(tr(l, "Appearance"), |ui| {
                             let mut changed = false;
-                            ui.label(tr(l, "Theme", "主题", "テーマ"));
+                            ui.label(tr(l, "Theme"));
                             ui.horizontal(|ui| {
-                                if ui.selectable_label(!self.theme_light, tr(l, "Dark", "深色", "ダーク")).clicked() {
+                                if ui.selectable_label(!self.theme_light, tr(l, "Dark")).clicked() {
                                     self.theme_light = false;
                                     changed = true;
                                 }
-                                if ui.selectable_label(self.theme_light, tr(l, "Light", "浅色", "ライト")).clicked() {
+                                if ui.selectable_label(self.theme_light, tr(l, "Light")).clicked() {
                                     self.theme_light = true;
                                     changed = true;
                                 }
                             });
                             ui.separator();
-                            ui.label(tr(l, "Theme color", "主题色", "テーマカラー"));
+                            ui.label(tr(l, "Theme color"));
                             ui.horizontal_wrapped(|ui| {
                                 for (name, rgb) in [
                                     ("Teal", [86, 144, 156]),
@@ -3031,22 +3263,22 @@ impl StudioApp {
                             }
                         });
                         ui.separator();
-                        ui.checkbox(&mut self.piano.snap_enabled, tr(l, "Magnetic Snap", "磁吸对齐", "スナップ"));
+                        ui.checkbox(&mut self.piano.snap_enabled, tr(l, "Magnetic Snap"));
                         ui.separator();
-                        if ui.button(tr(l, "Zoom In", "放大", "拡大")).clicked() {
+                        if ui.button(tr(l, "Zoom In")).clicked() {
                             self.piano.px_per_beat = (self.piano.px_per_beat * 1.22).min(420.0);
                             ui.close_menu();
                         }
-                        if ui.button(tr(l, "Zoom Out", "缩小", "縮小")).clicked() {
+                        if ui.button(tr(l, "Zoom Out")).clicked() {
                             self.piano.px_per_beat = (self.piano.px_per_beat * 0.82).max(36.0);
                             ui.close_menu();
                         }
-                        if ui.button(tr(l, "Fit Notes", "居中音符", "ノートに合わせる")).clicked() {
+                        if ui.button(tr(l, "Fit Notes")).clicked() {
                             self.piano.center_on_notes(&self.project);
                             ui.close_menu();
                         }
                         ui.separator();
-                        ui.menu_button(tr(l, "Follow", "走带跟随", "再生追従"), |ui| {
+                        ui.menu_button(tr(l, "Follow"), |ui| {
                             for mode in [FollowMode::SmoothCenter, FollowMode::Page, FollowMode::Off] {
                                 if ui.selectable_label(self.follow_mode == mode, mode.label_i18n(l)).clicked() {
                                     self.follow_mode = mode;
@@ -3060,18 +3292,19 @@ impl StudioApp {
                         });
                     });
 
-                    ui.menu_button(tr(l, "Track", "音轨", "トラック"), |ui| {
-                        if ui.button(tr(l, "Add Track", "添加音轨", "トラック追加")).clicked() {
+                    ui.menu_button(tr(l, "Track"), |ui| {
+                        if ui.button(tr(l, "Add Track")).clicked() {
                             let singer = self.project.active_track().singer_name.clone();
                             self.push_undo();
                             let idx = self.project.add_track(singer);
+                            self.project.tracks[idx].name = format!("{} {}", tr(self.lang, "Track"), idx + 1);
                             self.project.active_track = idx;
                             self.piano.selected.clear();
                             self.status_msg = format!("Added track {}", idx + 1);
                             ui.close_menu();
                         }
                         let can_remove = self.project.tracks.len() > 1;
-                        if ui.add_enabled(can_remove, egui::Button::new(tr(l, "Remove Track", "删除音轨", "トラック削除"))).clicked() {
+                        if ui.add_enabled(can_remove, egui::Button::new(tr(l, "Remove Track"))).clicked() {
                             self.push_undo();
                             let rm = self.project.active_track;
                             self.project.tracks.remove(rm);
@@ -3084,18 +3317,18 @@ impl StudioApp {
                         }
                         ui.separator();
                         let muted = self.project.active_track().mute;
-                        if ui.selectable_label(muted, tr(l, "Mute Active", "静音当前轨", "ミュート")).clicked() {
+                        if ui.selectable_label(muted, tr(l, "Mute Active")).clicked() {
                             self.project.active_track_mut().mute = !muted;
                             ui.close_menu();
                         }
                         let soloed = self.project.active_track().solo;
-                        if ui.selectable_label(soloed, tr(l, "Solo Active", "独奏当前轨", "ソロ")).clicked() {
+                        if ui.selectable_label(soloed, tr(l, "Solo Active")).clicked() {
                             self.project.active_track_mut().solo = !soloed;
                             ui.close_menu();
                         }
                     });
 
-                    ui.menu_button(tr(l, "Pitch", "音高", "ピッチ"), |ui| {
+                    ui.menu_button(tr(l, "Pitch"), |ui| {
                         for st in [
                             AutoPitchStyle::Pop,
                             AutoPitchStyle::Expressive,
@@ -3109,7 +3342,7 @@ impl StudioApp {
                             }
                         }
                         ui.separator();
-                        ui.label(RichText::new(tr(l, "Strength", "强度", "強さ")).size(10.5).color(theme_text_muted()));
+                        ui.label(RichText::new(tr(l, "Strength")).size(10.5).color(theme_text_muted()));
                         for (val, lbl) in [(0.7_f32, "70%"), (1.0, "100%"), (1.4, "140%")] {
                             if ui.selectable_label((self.auto_pitch_intensity - val).abs() < 0.05, lbl).clicked() {
                                 self.auto_pitch_intensity = val;
@@ -3119,23 +3352,23 @@ impl StudioApp {
                         }
                         ui.separator();
                         let has_curve = !self.project.active_track().pitch_curve.is_empty();
-                        if ui.add_enabled(has_curve, egui::Button::new(tr(l, "Smooth Curve", "平滑曲线", "滑らかにする"))).clicked() {
+                        if ui.add_enabled(has_curve, egui::Button::new(tr(l, "Smooth Curve"))).clicked() {
                             self.smooth_active_pitch_curve();
                             ui.close_menu();
                         }
-                        if ui.button(tr(l, "Reset Flat", "重置平直", "フラット化")).clicked() {
+                        if ui.button(tr(l, "Reset Flat")).clicked() {
                             self.reset_active_pitch();
                             ui.close_menu();
                         }
-                        if ui.button(tr(l, "Pitch Draw (3)", "直绘音高 (3)", "直接描画 (3)")).clicked() {
+                        if ui.button(tr(l, "Pitch Draw (3)")).clicked() {
                             self.piano.tool = ToolMode::PitchDraw;
                             ui.close_menu();
                         }
                     });
 
-                    ui.menu_button(tr(l, "Render", "渲染", "再生"), |ui| {
+                    ui.menu_button(tr(l, "Render"), |ui| {
                         let is_playing = self.audio.is_playing() || self.neural_track_rendering;
-                        if ui.button(if is_playing { tr(l, "Stop  Space", "停止  Space", "停止  Space") } else { tr(l, "Play  Space", "播放  Space", "再生  Space") }).clicked() {
+                        if ui.button(if is_playing { tr(l, "Stop  Space") } else { tr(l, "Play  Space") }).clicked() {
                             if is_playing {
                                 self.stream_job_id = None;
                                 if let Some(cancel) = &self.neural_track_cancel { cancel.store(true, Ordering::Relaxed); }
@@ -3148,34 +3381,34 @@ impl StudioApp {
                             }
                             ui.close_menu();
                         }
-                        if ui.add_enabled(!self.piano.selected.is_empty() && (self.engine.is_some() || !self.acoustic_models.is_empty()), egui::Button::new(tr(l, "Play Selected", "试听选中", "選択再生"))).clicked() {
+                        if ui.add_enabled(!self.piano.selected.is_empty() && (self.engine.is_some() || !self.acoustic_models.is_empty()), egui::Button::new(tr(l, "Play Selected"))).clicked() {
                             self.trigger_render(true, true, None, ui.ctx());
                             ui.close_menu();
                         }
-                        if ui.add_enabled(!self.rendering && self.engine.is_some(), egui::Button::new(tr(l, "Re-render", "重渲染", "再レンダリング"))).clicked() {
+                        if ui.add_enabled(!self.rendering && self.engine.is_some(), egui::Button::new(tr(l, "Re-render"))).clicked() {
                             self.trigger_render(false, false, None, ui.ctx());
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button(tr(l, "Clear RAM Cache", "清空内存缓存", "メモリキャッシュ消去")).clicked() {
+                        if ui.button(tr(l, "Clear RAM Cache")).clicked() {
                             if let Some(s) = &self.synth {
                                 s.clear_cache();
                             }
                             ui.close_menu();
                         }
-                        if ui.button(tr(l, "Clear OU Cache", "清理 OU 缓存", "OUキャッシュ消去")).clicked() {
+                        if ui.button(tr(l, "Clear OU Cache")).clicked() {
                             self.clear_openutau_cache();
                             ui.close_menu();
                         }
                     });
 
-                    ui.menu_button(tr(l, "Audio", "音频", "音声"), |ui| {
+                    ui.menu_button(tr(l, "Audio"), |ui| {
                         let active_p = self.detect_active_preset();
                         for (id, lbl) in [
-                            ("universal", tr(l, "Balanced", "平衡", "バランス")),
-                            ("airy", tr(l, "Bright", "明亮", "ブライト")),
-                            ("soft", tr(l, "Soft", "柔和", "ソフト")),
-                            ("raw", tr(l, "Raw", "原声", "原音")),
+                            ("universal", tr(l, "Balanced")),
+                            ("airy", tr(l, "Bright")),
+                            ("soft", tr(l, "Soft")),
+                            ("raw", tr(l, "Raw")),
                         ] {
                             if ui.selectable_label(active_p == Some(id), lbl).clicked() {
                                 self.apply_preset(id);
@@ -3183,8 +3416,8 @@ impl StudioApp {
                             }
                         }
                         ui.separator();
-                        ui.menu_button(tr(l, "Language", "语言", "言語"), |ui| {
-                            for lg in Lang::ALL {
+                        ui.menu_button(tr(l, "Language"), |ui| {
+                            for lg in Lang::available() {
                                 if ui.selectable_label(self.lang == lg, lg.display_name()).clicked() {
                                     self.lang = lg;
                                     self.save_ui_prefs();
@@ -3193,7 +3426,7 @@ impl StudioApp {
                             }
                         });
                         ui.separator();
-                        if ui.button(tr(l, "Save config.yaml", "保存 config.yaml", "config.yaml 保存")).clicked() {
+                        if ui.button(tr(l, "Save config.yaml")).clicked() {
                             if let Some(eng) = &self.engine {
                                 eng.set_config(self.dsp_cfg.clone());
                                 match eng.save_config() {
@@ -3238,7 +3471,7 @@ impl StudioApp {
                         ui.menu_button(
                             RichText::new(format!("{} ▾", self.lang.code())).size(10.5).color(theme_text_secondary()),
                             |ui| {
-                                for lg in Lang::ALL {
+                                for lg in Lang::available() {
                                     if ui.selectable_label(self.lang == lg, lg.display_name()).clicked() {
                                         self.lang = lg;
                                         self.save_ui_prefs();
@@ -3248,7 +3481,7 @@ impl StudioApp {
                             },
                         )
                         .response
-                        .on_hover_text(tr(l, "Switch UI language", "切换界面语言", "表示言語を切替"));
+                        .on_hover_text(tr(l, "Switch UI language"));
                     });
                 });
             });
@@ -3338,7 +3571,7 @@ impl StudioApp {
                     let l = self.lang;
                     let is_paused = self.follow_paused_by_user && self.audio.is_playing();
                     let (f_lbl, f_col) = if is_paused {
-                        (tr(l, "Follow: Paused", "跟随: 暂停", "追従: 一時停止"), ACCENT_AMBER)
+                        (tr(l, "Follow: Paused"), ACCENT_AMBER)
                     } else {
                         let c = match self.follow_mode {
                             FollowMode::SmoothCenter => theme_accent(),
@@ -3368,7 +3601,7 @@ impl StudioApp {
                             self.audio.set_volume(self.master_volume);
                         }
                         ui.spacing_mut().slider_width = old_w;
-                        ui.label(RichText::new(tr(l, "Out", "输出", "出力")).size(10.5).color(theme_text_muted()));
+                        ui.label(RichText::new(tr(l, "Out")).size(10.5).color(theme_text_muted()));
                     });
                 });
             });
@@ -3408,10 +3641,10 @@ impl StudioApp {
                 ui.vertical_centered(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(0.0, 8.0);
                     for (idx, tab, tip) in [
-                        (3usize, InspectorTab::Voices, tr(l, "Voicebanks", "声库列表", "音源一覧")),
-                        (0, InspectorTab::Dsp, tr(l, "DSP / Tone", "音色调音台", "トーン / DSP")),
-                        (1, InspectorTab::Note, tr(l, "Note Inspector", "音符参数", "ノート設定")),
-                        (2, InspectorTab::Sys, tr(l, "Engine & Logs", "引擎与日志", "エンジン / ログ")),
+                        (3usize, InspectorTab::Voices, tr(l, "Voicebanks")),
+                        (0, InspectorTab::Dsp, tr(l, "DSP / Tone")),
+                        (1, InspectorTab::Note, tr(l, "Note Inspector")),
+                        (2, InspectorTab::Sys, tr(l, "Engine & Logs")),
                     ] {
                         let active = self.open_cards[idx];
                         if rail_tab_icon_btn(ui, tab, active).on_hover_text(tip).clicked() {
@@ -3488,10 +3721,10 @@ impl StudioApp {
 
         for ((tab, anim), card_h) in visible.into_iter().zip(heights.into_iter()) {
             let (id_str, title) = match tab {
-                InspectorTab::Voices => ("float_card_voices", tr(l, "Voices", "声库", "音源")),
-                InspectorTab::Dsp => ("float_card_dsp", tr(l, "DSP", "调音", "DSP")),
-                InspectorTab::Note => ("float_card_note", tr(l, "Note", "音符", "ノート")),
-                InspectorTab::Sys => ("float_card_sys", tr(l, "Sys", "系统", "設定")),
+                InspectorTab::Voices => ("float_card_voices", tr(l, "Voices")),
+                InspectorTab::Dsp => ("float_card_dsp", tr(l, "DSP")),
+                InspectorTab::Note => ("float_card_note", tr(l, "Note")),
+                InspectorTab::Sys => ("float_card_sys", tr(l, "Sys")),
             };
             let slide_offset = (1.0 - anim) * 26.0;
             let card_x = avail.right() - card_w - 8.0 + slide_offset;
@@ -3546,7 +3779,7 @@ impl StudioApp {
                             let cc = close_rect.center();
                             ui.painter().line_segment([Pos2::new(cc.x - 5.0, cc.y - 5.0), Pos2::new(cc.x + 5.0, cc.y + 5.0)], Stroke::new(1.6_f32, c_fg));
                             ui.painter().line_segment([Pos2::new(cc.x + 5.0, cc.y - 5.0), Pos2::new(cc.x - 5.0, cc.y + 5.0)], Stroke::new(1.6_f32, c_fg));
-                            if close_resp.on_hover_text(tr(l, "Close", "收起", "閉じる")).clicked() {
+                            if close_resp.on_hover_text(tr(l, "Close")).clicked() {
                                 close_tab = Some(tab);
                             }
                             ui.painter().line_segment(
@@ -3637,35 +3870,35 @@ impl StudioApp {
     fn show_dsp_tab(&mut self, ui: &mut egui::Ui) {
         let active_preset = self.detect_active_preset();
         let l = self.lang;
-        section_hdr(ui, tr(l, "PRESETS", "预设", "プリセット"));
+        section_hdr(ui, tr(l, "PRESETS"));
         ui.columns(2, |cols| {
-            if flat_choice_btn(&mut cols[0], tr(l, "Balanced", "平衡", "バランス"), active_preset == Some("universal"), theme_accent()) {
+            if flat_choice_btn(&mut cols[0], tr(l, "Balanced"), active_preset == Some("universal"), theme_accent()) {
                 self.apply_preset("universal");
             }
-            if flat_choice_btn(&mut cols[1], tr(l, "Bright", "明亮", "ブライト"), active_preset == Some("airy"), theme_accent()) {
+            if flat_choice_btn(&mut cols[1], tr(l, "Bright"), active_preset == Some("airy"), theme_accent()) {
                 self.apply_preset("airy");
             }
         });
         ui.columns(2, |cols| {
-            if flat_choice_btn(&mut cols[0], tr(l, "Soft", "柔和", "ソフト"), active_preset == Some("soft"), theme_accent()) {
+            if flat_choice_btn(&mut cols[0], tr(l, "Soft"), active_preset == Some("soft"), theme_accent()) {
                 self.apply_preset("soft");
             }
-            if flat_choice_btn(&mut cols[1], tr(l, "Raw", "原声", "原音"), active_preset == Some("raw"), theme_accent()) {
+            if flat_choice_btn(&mut cols[1], tr(l, "Raw"), active_preset == Some("raw"), theme_accent()) {
                 self.apply_preset("raw");
             }
         });
 
         let mut changed = false;
-        section_hdr(ui, tr(l, "TONE", "音色", "トーン"));
+        section_hdr(ui, tr(l, "TONE"));
         let s1 = format!("{:.2}", self.dsp_cfg.dyn_deharsh);
-        changed |= inline_slider_row(ui, tr(l, "Deharsh", "去刺耳", "歯擦音"), &mut self.dsp_cfg.dyn_deharsh, 0.0..=2.0, s1, 1.0);
+        changed |= inline_slider_row(ui, tr(l, "Deharsh"), &mut self.dsp_cfg.dyn_deharsh, 0.0..=2.0, s1, 1.0);
         let s2 = format!("{:+.1} dB", self.dsp_cfg.high_bright_db);
-        changed |= inline_slider_row(ui, tr(l, "Air 7k+", "空气感", "エアー"), &mut self.dsp_cfg.high_bright_db, -4.0..=5.0, s2, 2.0);
+        changed |= inline_slider_row(ui, tr(l, "Air 7k+"), &mut self.dsp_cfg.high_bright_db, -4.0..=5.0, s2, 2.0);
         let s3 = format!("{:.2}", self.dsp_cfg.denoise_strength);
-        changed |= inline_slider_row(ui, tr(l, "Denoise", "降噪", "ノイズ"), &mut self.dsp_cfg.denoise_strength, 0.0..=3.0, s3, 1.6);
+        changed |= inline_slider_row(ui, tr(l, "Denoise"), &mut self.dsp_cfg.denoise_strength, 0.0..=3.0, s3, 1.6);
 
-        section_hdr(ui, tr(l, "ADV", "高级", "詳細"));
-        egui::CollapsingHeader::new(RichText::new(tr(l, "Filter / Loop / Cushion", "滤波 / 循环 / 高音柔化", "フィルタ / ループ / 高音")).size(11.0).color(theme_text_secondary()))
+        section_hdr(ui, tr(l, "ADV"));
+        egui::CollapsingHeader::new(RichText::new(tr(l, "Filter / Loop / Cushion")).size(11.0).color(theme_text_secondary()))
             .default_open(false)
             .show(ui, |ui| {
                 ui.add_space(2.0);
@@ -3679,17 +3912,17 @@ impl StudioApp {
                 changed |= inline_slider_row(ui, "SoftCut", &mut self.dsp_cfg.high_soft_harsh_db, 0.0..=8.0, hd_s, 1.5);
                 let gd_s = format!("{:.1} dB", self.dsp_cfg.high_soft_gain_db);
                 changed |= inline_slider_row(ui, "SoftGn", &mut self.dsp_cfg.high_soft_gain_db, 0.0..=6.0, gd_s, 1.5);
-                changed |= ui.checkbox(&mut self.dsp_cfg.auto_loop, tr(l, "Loop sustain", "长音循环", "ロングトーン")).changed();
+                changed |= ui.checkbox(&mut self.dsp_cfg.auto_loop, tr(l, "Loop sustain")).changed();
                 let ar_s = format!("{:.2}x", self.dsp_cfg.auto_loop_ratio);
                 changed |= inline_slider_row(ui, "LoopR", &mut self.dsp_cfg.auto_loop_ratio, 1.1..=3.0, ar_s, 1.85);
                 let pk_s = format!("{:.2}", self.dsp_cfg.peak_limit);
                 changed |= inline_slider_row(ui, "Peak", &mut self.dsp_cfg.peak_limit, 0.5..=1.0, pk_s, 0.95);
                 ui.add_space(3.0);
-                changed |= ui.checkbox(&mut self.dsp_cfg.wave_norm, tr(l, "Wave norm", "波形归一化", "波形正規化")).changed();
-                changed |= ui.checkbox(&mut self.dsp_cfg.loop_mode, tr(l, "Loop mode", "强制循环", "強制ループ")).changed();
+                changed |= ui.checkbox(&mut self.dsp_cfg.wave_norm, tr(l, "Wave norm")).changed();
+                changed |= ui.checkbox(&mut self.dsp_cfg.loop_mode, tr(l, "Loop mode")).changed();
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("OriginHop").size(10.5).color(theme_text_secondary()))
-                        .on_hover_text(tr(l, "Source STFT hop size (audio.origin_hop_size)", "源音频帧移（重启后需重新写入配置）", "元音声 hop サイズ"));
+                        .on_hover_text(tr(l, "Source STFT hop size (audio.origin_hop_size)"));
                     let mut oh = self.dsp_cfg.origin_hop_size as i32;
                     if ui.add(egui::DragValue::new(&mut oh).range(32..=1024).speed(16.0)).changed() {
                         self.dsp_cfg.origin_hop_size = oh.max(1) as usize;
@@ -3697,7 +3930,7 @@ impl StudioApp {
                     }
                     ui.add_space(6.0);
                     ui.label(RichText::new("Fill").size(10.5).color(theme_text_secondary()))
-                        .on_hover_text(tr(l, "Consonant/tail padding frames (processing.fill)", "前后填充帧数 (processing.fill)", "前後パディング帧数"));
+                        .on_hover_text(tr(l, "Consonant/tail padding frames (processing.fill)"));
                     let mut fl = self.dsp_cfg.fill as i32;
                     if ui.add(egui::DragValue::new(&mut fl).range(0..=64).speed(1.0)).changed() {
                         self.dsp_cfg.fill = fl.max(0) as usize;
@@ -3714,7 +3947,7 @@ impl StudioApp {
 
         ui.add_space(10.0);
         ui.columns(2, |cols| {
-            let apply_btn = egui::Button::new(RichText::new(tr(l, "Apply", "应用", "適用")).size(11.0).color(theme_text_primary()))
+            let apply_btn = egui::Button::new(RichText::new(tr(l, "Apply")).size(11.0).color(theme_text_primary()))
                 .fill(theme_accent_active_bg())
                 .stroke(Stroke::new(1.0_f32, theme_accent()))
                 .corner_radius(CornerRadius::same(2));
@@ -3725,7 +3958,7 @@ impl StudioApp {
             if cols[1]
                 .add_sized(
                     [cols[1].available_width(), 24.0],
-                    egui::Button::new(RichText::new(tr(l, "Save", "保存", "保存")).size(11.0)).corner_radius(CornerRadius::same(2)),
+                    egui::Button::new(RichText::new(tr(l, "Save")).size(11.0)).corner_radius(CornerRadius::same(2)),
                 )
                 .clicked()
             {
@@ -3742,7 +3975,7 @@ impl StudioApp {
         });
         ui.add_space(6.0);
         ui.label(
-            RichText::new(tr(l, "Live DSP · Save writes shared config.yaml", "实时生效 · 保存写入共享 config.yaml", "即時反映 · 保存で config.yaml 更新"))
+            RichText::new(tr(l, "Live DSP · Save writes shared config.yaml"))
                 .size(10.0)
                 .color(theme_text_muted()),
         );
@@ -3751,15 +3984,15 @@ impl StudioApp {
     fn show_note_tab(&mut self, ui: &mut egui::Ui) {
         let l = self.lang;
         if self.piano.selected.is_empty() {
-            section_hdr(ui, tr(l, "SELECTION", "选择", "選択"));
-            ui.label(RichText::new(tr(l, "No note selected", "未选中音符", "ノート未選択")).size(11.5).color(theme_text_secondary()));
+            section_hdr(ui, tr(l, "SELECTION"));
+            ui.label(RichText::new(tr(l, "No note selected")).size(11.5).color(theme_text_secondary()));
             ui.label(
-                RichText::new(tr(l, "Click note · Ctrl multi · Dbl-click lyric", "单击选中 · Ctrl 多选 · 双击改词", "クリック選択 · Ctrl複数 · ダブルクリック歌詞"))
+                RichText::new(tr(l, "Click note · Ctrl multi · Dbl-click lyric"))
                     .size(10.0)
                     .color(theme_text_muted()),
             );
 
-            section_hdr(ui, tr(l, "PITCH", "音高", "ピッチ"));
+            section_hdr(ui, tr(l, "PITCH"));
             let pts_len = self.project.active_track().pitch_curve.len();
             ui.label(
                 RichText::new(format!("PIT: {pts_len} pts"))
@@ -3771,20 +4004,20 @@ impl StudioApp {
             ui.columns(2, |cols| {
                 if flat_choice_btn(
                     &mut cols[0],
-                    tr(l, "Draw PIT", "直绘音高", "直接描画"),
+                    tr(l, "Draw PIT"),
                     self.piano.tool == ToolMode::PitchDraw,
                     ACCENT_AMBER,
                 ) {
                     self.piano.tool = ToolMode::PitchDraw;
                     self.status_msg = "Tool: Pitch Draw (L-draw / R-erase)".into();
                 }
-                if flat_choice_btn(&mut cols[1], tr(l, "Auto", "自动", "自動"), false, theme_accent()) {
+                if flat_choice_btn(&mut cols[1], tr(l, "Auto"), false, theme_accent()) {
                     self.run_auto_pitch(self.auto_pitch_style);
                 }
             });
             ui.add_space(2.0);
             let s_txt = format!("{:.0}%", self.auto_pitch_intensity * 100.0);
-            inline_slider_row(ui, tr(l, "Amount", "强度", "強さ"), &mut self.auto_pitch_intensity, 0.3..=1.8, s_txt, 1.0);
+            inline_slider_row(ui, tr(l, "Amount"), &mut self.auto_pitch_intensity, 0.3..=1.8, s_txt, 1.0);
             return;
         }
 
@@ -3830,35 +4063,35 @@ impl StudioApp {
 
         if let Some(ref_note) = self.project.active_track().notes.iter().find(|n| n.id == target_id).cloned() {
             if multi {
-                section_hdr(ui, tr(l, "MULTI", "多选", "複数選択"));
+                section_hdr(ui, tr(l, "MULTI"));
                 ui.label(
                     RichText::new(format!("{} notes", sel_ids.len()))
                         .size(11.5)
                         .color(theme_accent()),
                 );
             } else if let Some(note) = self.project.active_track_mut().notes.iter_mut().find(|n| n.id == target_id) {
-                section_hdr(ui, tr(l, "NOTE", "音符", "ノート"));
+                section_hdr(ui, tr(l, "NOTE"));
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("#{}", note.id)).monospace().size(11.0).color(theme_text_secondary()));
                     ui.label(RichText::new(midi_to_name(note.tone)).monospace().size(11.5).color(theme_accent()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add(egui::DragValue::new(&mut note.dur_tick).range(30..=19200).speed(10.0));
-                        ui.label(RichText::new(tr(l, "Dur", "时长", "長")).size(10.5).color(theme_text_muted()));
+                        ui.label(RichText::new(tr(l, "Dur")).size(10.5).color(theme_text_muted()));
                         if ui.add(egui::DragValue::new(&mut note.tone).range(36..=84)).changed() {
                             preview_midi = Some(note.tone);
                         }
-                        ui.label(RichText::new(tr(l, "Key", "音高", "音")).size(10.5).color(theme_text_muted()));
+                        ui.label(RichText::new(tr(l, "Key")).size(10.5).color(theme_text_muted()));
                     });
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr(l, "Lyric", "歌词", "歌詞")).size(11.0).color(theme_text_muted()));
+                    ui.label(RichText::new(tr(l, "Lyric")).size(11.0).color(theme_text_muted()));
                     if ui.text_edit_singleline(&mut note.lyric).changed() {
                         note.phoneme.clear();
                         need_undo = true;
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr(l, "Phoneme", "音素", "音素")).size(11.0).color(theme_text_muted()));
+                    ui.label(RichText::new(tr(l, "Phoneme")).size(11.0).color(theme_text_muted()));
                     if ui.text_edit_singleline(&mut note.phoneme).changed() {
                         need_undo = true;
                     }
@@ -3912,7 +4145,7 @@ impl StudioApp {
             let mut g_v = ref_note.gender_g;
             let mut nflags_v = ref_note.flags.clone();
             let mut snap_v = ref_note.snap_first;
-            section_hdr(ui, tr(l, "EXPR", "表情", "表情"));
+            section_hdr(ui, tr(l, "EXPR"));
             let s_dyn = format!("{:.0}%", dyn_v);
             let c_dyn = inline_slider_row(ui, "DYN", &mut dyn_v, 0.0..=200.0, s_dyn, 100.0);
             let s_vel = format!("{:.0}", vel_v);
@@ -3928,14 +4161,14 @@ impl StudioApp {
                 ui.label(RichText::new("Flags").size(10.5).color(theme_text_secondary()))
                     .on_hover_text("e.g. g-5 Hb120 Ht20 B0");
                 c_nflags = ui
-                    .add(egui::TextEdit::singleline(&mut nflags_v).desired_width(ui.available_width() - 4.0).hint_text(tr(l, "Optional flags", "单音符 Flags（可选）", "ノート Flags")))
+                    .add(egui::TextEdit::singleline(&mut nflags_v).desired_width(ui.available_width() - 4.0).hint_text(tr(l, "Optional flags")))
                     .changed();
             });
             let eff_preview = ref_note.effective_flags(&self.project.active_track().flags);
             if !eff_preview.is_empty() {
                 ui.label(RichText::new(format!("→ {eff_preview}")).monospace().size(9.5).color(theme_text_muted()));
             }
-            let c_snap = ui.checkbox(&mut snap_v, tr(l, "Snap first", "首点衔接", "先頭接続")).changed();
+            let c_snap = ui.checkbox(&mut snap_v, tr(l, "Snap first")).changed();
 
             if c_dyn || c_vel || c_hb || c_ht || c_g || c_nflags || c_snap {
                 need_undo = true;
@@ -3965,49 +4198,49 @@ impl StudioApp {
             let mut c_vsh = false;
             let mut pitch_preset: Option<&'static str> = None;
 
-            section_hdr(ui, tr(l, "VIB", "颤音", "ビブラート"));
+            section_hdr(ui, tr(l, "VIB"));
             let s_vs = format!("{:.0}%", vs_v);
-            let c_vs = inline_slider_row(ui, tr(l, "Start", "起点", "開始"), &mut vs_v, 0.0..=100.0, s_vs, 40.0);
+            let c_vs = inline_slider_row(ui, tr(l, "Start"), &mut vs_v, 0.0..=100.0, s_vs, 40.0);
             let s_ve = format!("{:.0}%", ve_v);
-            let c_ve = inline_slider_row(ui, tr(l, "End", "终点", "終了"), &mut ve_v, 0.0..=100.0, s_ve, 100.0);
+            let c_ve = inline_slider_row(ui, tr(l, "End"), &mut ve_v, 0.0..=100.0, s_ve, 100.0);
             let s_vf = format!("{:.1} Hz", vf_v);
-            let c_vf = inline_slider_row(ui, tr(l, "Freq", "频率", "周波数"), &mut vf_v, 1.0..=12.0, s_vf, 5.7);
+            let c_vf = inline_slider_row(ui, tr(l, "Freq"), &mut vf_v, 1.0..=12.0, s_vf, 5.7);
             let s_vd = format!("{:.0} c", vd_v);
-            let c_vd = inline_slider_row(ui, tr(l, "Dep", "深度", "深"), &mut vd_v, 0.0..=120.0, s_vd, 25.0);
+            let c_vd = inline_slider_row(ui, tr(l, "Dep"), &mut vd_v, 0.0..=120.0, s_vd, 25.0);
             if ve_v > vs_v {
                 let s_fi = format!("{:.0}%", vfi_v);
-                c_vfi = inline_slider_row(ui, tr(l, "In", "淡入", "入"), &mut vfi_v, 0.0..=50.0, s_fi, 15.0);
+                c_vfi = inline_slider_row(ui, tr(l, "In"), &mut vfi_v, 0.0..=50.0, s_fi, 15.0);
                 let s_fo = format!("{:.0}%", vfo_v);
-                c_vfo = inline_slider_row(ui, tr(l, "Out", "淡出", "出"), &mut vfo_v, 0.0..=50.0, s_fo, 15.0);
+                c_vfo = inline_slider_row(ui, tr(l, "Out"), &mut vfo_v, 0.0..=50.0, s_fo, 15.0);
                 let s_sh = format!("{:.0}%", vsh_v);
-                c_vsh = inline_slider_row(ui, tr(l, "Phase", "相位", "位相"), &mut vsh_v, 0.0..=100.0, s_sh, 0.0);
+                c_vsh = inline_slider_row(ui, tr(l, "Phase"), &mut vsh_v, 0.0..=100.0, s_sh, 0.0);
             }
             ui.columns(3, |cols| {
-                if flat_choice_btn(&mut cols[0], tr(l, "Flat", "平直", "平"), false, theme_accent()) {
+                if flat_choice_btn(&mut cols[0], tr(l, "Flat"), false, theme_accent()) {
                     pitch_preset = Some("flat");
                 }
-                if flat_choice_btn(&mut cols[1], tr(l, "Up", "上滑", "上"), false, theme_accent()) {
+                if flat_choice_btn(&mut cols[1], tr(l, "Up"), false, theme_accent()) {
                     pitch_preset = Some("up");
                 }
-                if flat_choice_btn(&mut cols[2], tr(l, "Down", "下滑", "下"), false, theme_accent()) {
+                if flat_choice_btn(&mut cols[2], tr(l, "Down"), false, theme_accent()) {
                     pitch_preset = Some("down");
                 }
             });
 
-            section_hdr(ui, tr(l, "PITCH", "音高", "ピッチ"));
+            section_hdr(ui, tr(l, "PITCH"));
             let s_amt = format!("{:.0}%", self.auto_pitch_intensity * 100.0);
-            inline_slider_row(ui, tr(l, "Amount", "强度", "強さ"), &mut self.auto_pitch_intensity, 0.3..=1.8, s_amt, 1.0);
+            inline_slider_row(ui, tr(l, "Amount"), &mut self.auto_pitch_intensity, 0.3..=1.8, s_amt, 1.0);
             ui.columns(2, |cols| {
                 if flat_choice_btn(
                     &mut cols[0],
-                    tr(l, "Draw PIT", "直绘音高", "直接描画"),
+                    tr(l, "Draw PIT"),
                     self.piano.tool == ToolMode::PitchDraw,
                     ACCENT_AMBER,
                 ) {
                     self.piano.tool = ToolMode::PitchDraw;
                     self.status_msg = "Tool: Pitch Draw (L-draw / R-erase)".into();
                 }
-                if flat_choice_btn(&mut cols[1], tr(l, "Auto", "自动", "自動"), false, theme_accent()) {
+                if flat_choice_btn(&mut cols[1], tr(l, "Auto"), false, theme_accent()) {
                     self.run_auto_pitch(self.auto_pitch_style);
                 }
             });
@@ -4016,7 +4249,7 @@ impl StudioApp {
                     .add_enabled_ui(has_sel_pitch_dev, |ui| {
                         ui.add_sized(
                             [ui.available_width(), 22.0],
-                            egui::Button::new(RichText::new(tr(l, "Smooth", "平滑", "滑らか")).size(11.0)).corner_radius(CornerRadius::same(2)),
+                            egui::Button::new(RichText::new(tr(l, "Smooth")).size(11.0)).corner_radius(CornerRadius::same(2)),
                         )
                     })
                     .inner
@@ -4032,7 +4265,7 @@ impl StudioApp {
                     .add_enabled_ui(has_sel_pitch_dev, |ui| {
                         ui.add_sized(
                             [ui.available_width(), 22.0],
-                            egui::Button::new(RichText::new(tr(l, "Clear", "清除", "消去")).size(11.0)).corner_radius(CornerRadius::same(2)),
+                            egui::Button::new(RichText::new(tr(l, "Clear")).size(11.0)).corner_radius(CornerRadius::same(2)),
                         )
                     })
                     .inner
@@ -4058,7 +4291,7 @@ impl StudioApp {
                 let mut add_pt = false;
                 let mut del_pt: Option<usize> = None;
                 let mut changed_pt = false;
-                let hdr_lbl = format!("{} ({pt_count})", tr(l, "Control Points", "音高控制点", "制御点"));
+                let hdr_lbl = format!("{} ({pt_count})", tr(l, "Control Points"));
                 egui::CollapsingHeader::new(RichText::new(hdr_lbl).size(10.5).color(theme_text_secondary()))
                     .default_open(false)
                     .show(ui, |ui| {
@@ -4098,7 +4331,7 @@ impl StudioApp {
                                     }
                                 });
                             }
-                            if ui.small_button(tr(l, "+ Point", "+ 添加控制点", "+ 点追加")).clicked() {
+                            if ui.small_button(tr(l, "+ Point")).clicked() {
                                 add_pt = true;
                             }
                             if changed_pt {
@@ -4232,6 +4465,39 @@ impl StudioApp {
             .is_some_and(|path| self.save_project_to(path))
     }
 
+    fn show_app_update_prompt(&mut self, ctx: &egui::Context) {
+        let Some(release) = self.app_update.clone() else { return; };
+        let mut open = true;
+        let mut dismiss = false;
+        let mut start = false;
+        egui::Window::new("Easy2Sound Studio 更新").collapsible(false).resizable(false)
+            .open(&mut open).show(ctx, |ui| {
+                ui.label(format!("发现 Studio 新版本 {}。", release.version));
+                ui.label("选择下载来源。下载完成后会启动安装程序并关闭 Studio。");
+                for (idx, label) in ["GitHub 原站", "fastgit.cc", "gh.dpic.top"].iter().enumerate() {
+                    ui.radio_value(&mut self.app_update_source, idx, *label);
+                }
+                ui.checkbox(&mut self.skip_app_updates, "不再提醒应用更新");
+                if self.project_is_dirty() {
+                    ui.colored_label(Color32::YELLOW, "当前工程尚未保存。请先保存工程，再开始更新。");
+                }
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!self.project_is_dirty() && self.app_update_download_rx.is_none(), egui::Button::new("下载并安装")).clicked() { start = true; }
+                    if ui.button("稍后").clicked() { dismiss = true; }
+                });
+            });
+        if !open || dismiss { self.app_update = None; self.save_ui_prefs(); }
+        if start {
+            self.save_ui_prefs();
+            let mirror = ["GitHub", "fastgit.cc", "gh.dpic.top"][self.app_update_source].to_owned();
+            let (tx, rx) = mpsc::channel();
+            self.app_update_download_rx = Some(rx);
+            self.status_msg = format!("正在从 {mirror} 下载 Studio 安装程序…");
+            let ctx = ctx.clone();
+            std::thread::spawn(move || { let _ = tx.send(update::download_and_launch(&release, &mirror)); ctx.request_repaint(); });
+        }
+    }
+
     fn show_exit_prompt(&mut self, ctx: &egui::Context) {
         if !self.show_exit_prompt {
             return;
@@ -4296,8 +4562,6 @@ impl StudioApp {
                             RichText::new(tr(
                                 l,
                                 "Save changes before closing?",
-                                "退出前保存更改？",
-                                "終了前に変更を保存しますか？",
                             ))
                             .strong()
                             .size(14.0)
@@ -4327,7 +4591,7 @@ impl StudioApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let save_btn = egui::Button::new(
-                                RichText::new(tr(l, "Save", "保存", "保存"))
+                                RichText::new(tr(l, "Save"))
                                     .size(11.5)
                                     .color(Color32::WHITE),
                             )
@@ -4340,7 +4604,7 @@ impl StudioApp {
                             }
 
                             let discard_btn = egui::Button::new(
-                                RichText::new(tr(l, "Don't Save", "不保存", "保存しない"))
+                                RichText::new(tr(l, "Don't Save"))
                                     .size(11.5)
                                     .color(theme_text_primary()),
                             )
@@ -4353,7 +4617,7 @@ impl StudioApp {
                             }
 
                             let cancel_btn = egui::Button::new(
-                                RichText::new(tr(l, "Cancel", "取消", "キャンセル"))
+                                RichText::new(tr(l, "Cancel"))
                                     .size(11.5)
                                     .color(theme_text_secondary()),
                             )
@@ -4395,7 +4659,7 @@ impl StudioApp {
         let active_is_ai = self.acoustic_models.iter().any(|(n, _)| n == &active_singer);
 
         ui.label(
-            RichText::new(format!("{}: {active_track_name}", tr(l, "Track", "当前音轨", "トラック")))
+            RichText::new(format!("{}: {active_track_name}", tr(l, "Track")))
                 .size(10.0)
                 .color(theme_text_muted()),
         );
@@ -4406,9 +4670,9 @@ impl StudioApp {
 
         // ── AI Acoustic Models ──
         ui.horizontal(|ui| {
-            ui.label(RichText::new(tr(l, "AI MODELS", "AI 声库", "AI モデル")).strong().size(10.0).color(theme_accent()));
+            ui.label(RichText::new(tr(l, "AI MODELS")).strong().size(10.0).color(theme_accent()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button(tr(l, "Folder...", "选择目录...", "フォルダ...")).clicked() {
+                if ui.small_button(tr(l, "Folder...")).clicked() {
                     if let Some(p) = rfd::FileDialog::new().pick_folder() {
                         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Model".into());
                         self.acoustic_model_dir = Some(p.clone());
@@ -4431,7 +4695,7 @@ impl StudioApp {
 
         if self.acoustic_models.is_empty() {
             ui.label(
-                RichText::new(tr(l, "No AI models detected.", "未检测到 AI 声库模型。", "AI モデルが見つかりません。"))
+                RichText::new(tr(l, "No AI models detected."))
                     .size(10.0)
                     .color(theme_text_muted()),
             );
@@ -4458,12 +4722,12 @@ impl StudioApp {
 
         // ── UTAU Voicebanks ──
         ui.horizontal(|ui| {
-            ui.label(RichText::new(tr(l, "UTAU VOICEBANKS", "UTAU 声库", "UTAU 音源")).strong().size(10.0).color(ACCENT_AMBER));
+            ui.label(RichText::new(tr(l, "UTAU VOICEBANKS")).strong().size(10.0).color(ACCENT_AMBER));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("↻").on_hover_text(tr(l, "Rescan voicebanks", "重新扫描声库", "音源を再スキャン")).clicked() {
+                if ui.small_button("↻").on_hover_text(tr(l, "Rescan voicebanks")).clicked() {
                     self.rescan_voicebanks();
                 }
-                if ui.small_button(tr(l, "+ Dir", "+ 目录", "+ 追加")).clicked() {
+                if ui.small_button(tr(l, "+ Dir")).clicked() {
                     self.pick_voicebank_dir();
                 }
             });
@@ -4479,7 +4743,7 @@ impl StudioApp {
 
         if self.voicebanks.is_empty() {
             ui.label(
-                RichText::new(tr(l, "No UTAU voicebanks found.", "未检测到 UTAU 声库。", "UTAU 音源が見つかりません。"))
+                RichText::new(tr(l, "No UTAU voicebanks found."))
                     .size(10.0)
                     .color(theme_text_muted()),
             );
@@ -4524,11 +4788,11 @@ impl StudioApp {
         let mut flags_buf = self.project.active_track().flags.clone();
         let mut changed = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(tr(l, "Flags", "轨道Flags", "トラックFlags")).size(10.5).color(theme_text_secondary()))
+            ui.label(RichText::new(tr(l, "Flags")).size(10.5).color(theme_text_secondary()))
                 .on_hover_text("e.g. g-5 Hb120 Ht20 B0");
             if ui
                 .add(egui::TextEdit::singleline(&mut flags_buf).desired_width(ui.available_width() - 4.0).hint_text("g0 Hb100 Ht0"))
-                .on_hover_text(tr(l, "Default flags merged with every note in this track", "本音轨默认 Flags（会与单音符 Flags 合并）", "トラック全体の既定 Flags"))
+                .on_hover_text(tr(l, "Default flags merged with every note in this track"))
                 .changed()
             {
                 changed = true;
@@ -4559,7 +4823,7 @@ impl StudioApp {
             .unwrap_or_else(|| vb.color_options[0].label.clone());
         let mut next_spec: Option<String> = None;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(tr(l, "Color", "子音色", "音源色")).size(10.5).color(theme_text_secondary()));
+            ui.label(RichText::new(tr(l, "Color")).size(10.5).color(theme_text_secondary()));
             egui::ComboBox::from_id_salt(id_salt)
                 .selected_text(RichText::new(cur_label).size(10.5))
                 .width(170.0)
@@ -4585,7 +4849,14 @@ impl StudioApp {
 
     fn show_sys_tab(&mut self, ui: &mut egui::Ui) {
         let l = self.lang;
-        section_hdr(ui, tr(l, "ENGINE", "引擎", "エンジン"));
+        if ui.button(tr(l, "Download vocoder model...")).clicked() {
+            self.vocoder_offer = false;
+            self.vocoder_manual_open = true;
+            if self.vocoder_versions.is_empty() && self.vocoder_versions_rx.is_none() {
+                self.fetch_vocoder_versions(ui.ctx());
+            }
+        }
+        section_hdr(ui, tr(l, "ENGINE"));
         if let Some(eng) = &self.engine {
             ui.label(RichText::new(format!("Backend: {}", eng.provider_name)).size(11.0).color(theme_text_primary()));
             ui.label(
@@ -4599,7 +4870,7 @@ impl StudioApp {
         } else {
             ui.label(RichText::new("Initializing ONNX / DirectML...").size(11.0).color(theme_text_secondary()));
         }
-        section_hdr(ui, tr(l, "ACOUSTIC MODEL (AI)", "AI 声库模型", "AI 音響モデル"));
+        section_hdr(ui, tr(l, "ACOUSTIC MODEL (AI)"));
         let model_label = self.acoustic_model_dir.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "No model selected".into());
         ui.label(RichText::new(format!("Model: {model_label}")).size(10.0).color(theme_text_secondary()));
         let mut model_changed = false;
@@ -4621,20 +4892,20 @@ impl StudioApp {
             if let Some(p) = rfd::FileDialog::new().pick_folder() { self.acoustic_model_dir = Some(p); self.save_ui_prefs(); }
         }
 
-        section_hdr(ui, tr(l, "UTAU VOICEBANK", "UTAU 声库", "UTAU 音源"));
+        section_hdr(ui, tr(l, "UTAU VOICEBANK"));
         let active_singer = self.project.active_track().singer_name.clone();
         let active_is_ai = self.acoustic_models.iter().any(|(n, _)| n == &active_singer);
         let utau_selected_text = if !active_is_ai && !active_singer.is_empty() {
             active_singer.clone()
         } else {
-            tr(l, "Select UTAU voicebank", "选择 UTAU 声库", "UTAU 音源を選択").to_string()
+            tr(l, "Select UTAU voicebank").to_string()
         };
         let mut picked_utau: Option<usize> = None;
         egui::ComboBox::from_id_salt("utau_vb_choice")
             .selected_text(utau_selected_text)
             .show_ui(ui, |ui| {
                 if self.voicebanks.is_empty() {
-                    ui.label(tr(l, "No UTAU voicebanks found.", "未检测到 UTAU 声库。", "UTAU 音源が見つかりません。"));
+                    ui.label(tr(l, "No UTAU voicebanks found."));
                 } else {
                     for (idx, vb) in self.voicebanks.iter().enumerate() {
                         let sel = !active_is_ai && active_singer == vb.name;
@@ -4648,19 +4919,26 @@ impl StudioApp {
             self.select_utau_vb_for_active_track(idx);
         }
         ui.horizontal(|ui| {
-            if ui.small_button(tr(l, "Add VB Dir...", "添加声库目录...", "音源フォルダ...")).clicked() {
+            if ui.small_button(tr(l, "Add VB Dir...")).clicked() {
                 self.pick_voicebank_dir();
             }
-            if ui.small_button(tr(l, "Rescan", "重新扫描", "再読込")).clicked() {
+            if ui.small_button(tr(l, "Rescan")).clicked() {
                 self.rescan_voicebanks();
             }
         });
         self.show_utau_color_combo(ui, "sys_utau_color");
         self.show_track_flags_row(ui);
-        let vocoder_label = self.vocoder_path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "No vocoder selected".into());
+        let vocoder_label = self.vocoder_path.as_ref().and_then(|p| p.parent()).and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "No vocoder selected".into());
         ui.label(RichText::new(format!("Vocoder: {vocoder_label}")).size(10.0).color(theme_text_secondary()));
+        if let Some(path) = &self.vocoder_path {
+            ui.label(RichText::new(path.display().to_string()).size(9.0).color(theme_text_muted()));
+        }
         if ui.small_button("Choose vocoder ONNX...").clicked() {
-            if let Some(p) = rfd::FileDialog::new().add_filter("ONNX model", &["onnx"]).pick_file() { self.vocoder_path = Some(p); self.save_ui_prefs(); }
+            if let Some(p) = rfd::FileDialog::new().add_filter("ONNX model", &["onnx"]).pick_file() {
+                self.vocoder_path = Some(p);
+                self.save_ui_prefs();
+                self.reload_engine(ui.ctx());
+            }
         }
         let phonemer_label = self.phonemer_path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "None (use existing phonemes)".into());
         ui.label(RichText::new(format!("Phonemer: {phonemer_label}")).size(10.0).color(theme_text_secondary()));
@@ -4684,7 +4962,9 @@ impl StudioApp {
         if phonemer_changed { self.save_ui_prefs(); }
         ui.horizontal(|ui| {
             if ui.small_button("Choose phonemer...").clicked() {
-                if let Some(p) = rfd::FileDialog::new().add_filter("Phonemer", &["exe"]).pick_file() {
+                let dialog = rfd::FileDialog::new();
+                let dialog = if cfg!(windows) { dialog.add_filter("Phonemer", &["exe"]) } else { dialog };
+                if let Some(p) = dialog.pick_file() {
                     self.phonemer_path = Some(p);
                     self.save_ui_prefs();
                 }
@@ -4711,9 +4991,9 @@ impl StudioApp {
             ui.label(RichText::new(label).size(10.0).color(ACCENT_AMBER));
         }
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{}: {}", tr(l, "RAM Cache", "内存缓存", "キャッシュ"), self.cache_size)).monospace().size(10.5).color(theme_text_secondary()));
+            ui.label(RichText::new(format!("{}: {}", tr(l, "RAM Cache"), self.cache_size)).monospace().size(10.5).color(theme_text_secondary()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button(tr(l, "Clear", "清空", "消去")).clicked() {
+                if ui.small_button(tr(l, "Clear")).clicked() {
                     if let Some(s) = &self.synth {
                         s.clear_cache();
                     }
@@ -4721,7 +5001,7 @@ impl StudioApp {
             });
         });
 
-        section_hdr(ui, tr(l, "BRIDGE", "桥接", "連携"));
+        section_hdr(ui, tr(l, "BRIDGE"));
         let running = self.http_bridge.is_some();
         if ui
             .add_enabled(
@@ -4735,14 +5015,14 @@ impl StudioApp {
         }
         ui.label(RichText::new(&self.bridge_msg).size(10.0).color(theme_text_muted()));
         if ui
-            .add(egui::Button::new(RichText::new(tr(l, "Clean OU Cache", "清理 OU 缓存", "OUキャッシュ消去")).size(11.0)).corner_radius(CornerRadius::same(2)))
+            .add(egui::Button::new(RichText::new(tr(l, "Clean OU Cache")).size(11.0)).corner_radius(CornerRadius::same(2)))
             .clicked()
         {
             self.clear_openutau_cache();
         }
 
-        section_hdr(ui, tr(l, "PORTRAIT", "立绘背景", "立ち絵背景"));
-        if ui.checkbox(&mut self.show_portrait, tr(l, "Show in Piano Roll", "在钢琴窗显示立绘", "ピアノロールに表示")).changed() {
+        section_hdr(ui, tr(l, "PORTRAIT"));
+        if ui.checkbox(&mut self.show_portrait, tr(l, "Show in Piano Roll")).changed() {
             self.save_ui_prefs();
         }
         let cur_name = self
@@ -4751,14 +5031,14 @@ impl StudioApp {
             .or(self.portrait_loaded_path.as_ref())
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| tr(l, "None", "无（跟随声库）", "なし（音源自動）").into());
+            .unwrap_or_else(|| tr(l, "None").into());
         ui.label(RichText::new(cur_name).size(10.0).color(theme_text_muted()));
         ui.horizontal(|ui| {
-            if ui.small_button(tr(l, "Choose...", "选择图片...", "選択...")).clicked() {
+            if ui.small_button(tr(l, "Choose...")).clicked() {
                 self.pick_custom_portrait();
             }
             if self.custom_portrait_path.is_some()
-                && ui.small_button(tr(l, "Auto", "跟随声库", "音源自動")).clicked()
+                && ui.small_button(tr(l, "Auto")).clicked()
             {
                 self.custom_portrait_path = None;
                 self.portrait_loaded_path = None;
@@ -4769,7 +5049,7 @@ impl StudioApp {
         if ui
             .add(
                 egui::Slider::new(&mut op_pct, 5.0..=85.0)
-                    .text(tr(l, "Opacity", "透明度", "不透明度"))
+                    .text(tr(l, "Opacity"))
                     .suffix("%")
                     .fixed_decimals(0),
             )
@@ -4782,7 +5062,7 @@ impl StudioApp {
         if ui
             .add(
                 egui::Slider::new(&mut sc_pct, 40.0..=150.0)
-                    .text(tr(l, "Scale", "缩放", "倍率"))
+                    .text(tr(l, "Scale"))
                     .suffix("%")
                     .fixed_decimals(0),
             )
@@ -4792,11 +5072,11 @@ impl StudioApp {
             self.save_ui_prefs();
         }
 
-        section_hdr(ui, tr(l, "LOG", "日志", "ログ"));
+        section_hdr(ui, tr(l, "LOG"));
         ui.horizontal(|ui| {
-            ui.label(RichText::new(tr(l, "Recent", "最近", "履歴")).size(10.0).color(theme_text_muted()));
+            ui.label(RichText::new(tr(l, "Recent")).size(10.0).color(theme_text_muted()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button(tr(l, "Clear", "清空", "消去")).clicked() {
+                if ui.small_button(tr(l, "Clear")).clicked() {
                     engine_log::clear_logs();
                 }
             });
@@ -4897,6 +5177,10 @@ impl eframe::App for StudioApp {
         for file in dropped {
             if let Some(path) = file.path {
                 if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("uar")) {
+                    self.archive_voicebank_name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    self.archive_avatar.clear();
+                    self.archive_portrait.clear();
+                    self.archive_images = install::archive_images(&path, self.archive_name_encoding);
                     self.voicebank_archive = Some(path);
                 } else {
                     self.open_or_import_path(&path, ctx);
@@ -4964,7 +5248,10 @@ impl eframe::App for StudioApp {
             .collect();
 
         let active_vb = self.get_loaded_vb_for_track(active_idx);
-        self.sync_portrait(ctx, active_vb.as_ref());
+        let active_ai_dir = self.acoustic_models.iter()
+            .find(|(name, _)| name == &self.project.active_track().singer_name)
+            .map(|(_, path)| path.clone());
+        self.sync_portrait(ctx, active_vb.as_ref(), active_ai_dir.as_deref());
         let (cp, cs) = split_color_spec(&self.project.active_track().color_override);
         let resolved_aliases: HashMap<u64, (String, bool)> = if let Some(vb) = &active_vb {
             resolve_track_notes(
@@ -5091,26 +5378,26 @@ impl eframe::App for StudioApp {
                         ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
                         ui.horizontal_centered(|ui| {
                             if tool_icon_btn(ui, ToolMode::Select, self.piano.tool == ToolMode::Select)
-                                .on_hover_text(tr(l, "Select / Move / Resize (1 / V)", "选择 / 移动 / 缩放 (1 / V)", "選択 / 移動 / 伸縮 (1 / V)"))
+                                .on_hover_text(tr(l, "Select / Move / Resize (1 / V)"))
                                 .clicked()
                             {
                                 self.piano.tool = ToolMode::Select;
                             }
                             if tool_icon_btn(ui, ToolMode::Pencil, self.piano.tool == ToolMode::Pencil)
-                                .on_hover_text(tr(l, "Draw Note (2 / B)", "画笔新建音符 (2 / B)", "ノート描画 (2 / B)"))
+                                .on_hover_text(tr(l, "Draw Note (2 / B)"))
                                 .clicked()
                             {
                                 self.piano.tool = ToolMode::Pencil;
                             }
                             let pitch_active = self.piano.tool == ToolMode::PitchDraw;
                             if tool_icon_btn(ui, ToolMode::PitchDraw, pitch_active)
-                                .on_hover_text(tr(l, "Pitch Draw (3 / P) · R-erase", "直绘音高 (3 / P) · 右键擦除", "ピッチ直接描画 (3 / P) · 右消去"))
+                                .on_hover_text(tr(l, "Pitch Draw (3 / P) · R-erase"))
                                 .clicked()
                             {
                                 self.piano.tool = ToolMode::PitchDraw;
                             }
                             if tool_icon_btn(ui, ToolMode::Split, self.piano.tool == ToolMode::Split)
-                                .on_hover_text(tr(l, "Split notes", "切割音符", "ノート分割"))
+                                .on_hover_text(tr(l, "Split notes"))
                                 .clicked()
                             {
                                 self.piano.tool = ToolMode::Split;
@@ -5119,7 +5406,7 @@ impl eframe::App for StudioApp {
                             ui.separator();
                             let split_active = self.arrangement.tool == ArrTool::Split;
                             if arr_split_icon_btn(ui, split_active)
-                                .on_hover_text(tr(l, "Split arrangement clips", "切割编曲音轨", "アレンジクリップを分割"))
+                                .on_hover_text(tr(l, "Split arrangement clips"))
                                 .clicked()
                             {
                                 self.arrangement.tool = if split_active { ArrTool::Select } else { ArrTool::Split };
@@ -5127,7 +5414,7 @@ impl eframe::App for StudioApp {
                             ui.separator();
                             let snap_is_on = self.piano.snap_enabled && self.piano.snap_div > 0;
                             if magnet_icon_btn(ui, snap_is_on)
-                                .on_hover_text(tr(l, "Magnetic snap to notes & grid (Alt to bypass)", "磁吸对齐音符边缘与网格（按住 Alt 临时关闭）", "ノート端とグリッドへ吸着（Altで一時解除）"))
+                                .on_hover_text(tr(l, "Magnetic snap to notes & grid (Alt to bypass)"))
                                 .clicked()
                             {
                                 if snap_is_on {
@@ -5140,7 +5427,7 @@ impl eframe::App for StudioApp {
                                 }
                             }
                             let snap_label = if !snap_is_on {
-                                tr(l, "Off", "关闭", "オフ")
+                                tr(l, "Off")
                             } else {
                                 match self.piano.snap_div {
                                     1 => "1/4",
@@ -5172,7 +5459,7 @@ impl eframe::App for StudioApp {
                                     }
                                     ui.separator();
                                     if ui
-                                        .selectable_label(!snap_is_on, tr(l, "Off", "关闭", "オフ"))
+                                        .selectable_label(!snap_is_on, tr(l, "Off"))
                                         .clicked()
                                     {
                                         self.piano.snap_enabled = false;
@@ -5180,14 +5467,14 @@ impl eframe::App for StudioApp {
                                 });
                             ui.separator();
                             if wave_icon_btn(ui, self.piano.show_wave_overlay)
-                                .on_hover_text(tr(l, "Toggle waveform overlay", "显示 / 隐藏音符下方的半透明波形", "ノート下の半透明波形を表示/非表示"))
+                                .on_hover_text(tr(l, "Toggle waveform overlay"))
                                 .clicked()
                             {
                                 self.piano.show_wave_overlay = !self.piano.show_wave_overlay;
                             }
                             ui.separator();
 
-                            ui.menu_button(RichText::new(tr(l, "Auto ▾", "自动 ▾", "自動 ▾")).size(11.0).color(theme_accent()), |ui| {
+                            ui.menu_button(RichText::new(tr(l, "Auto ▾")).size(11.0).color(theme_accent()), |ui| {
                                 for st in [
                                     AutoPitchStyle::Pop,
                                     AutoPitchStyle::Expressive,
@@ -5209,11 +5496,11 @@ impl eframe::App for StudioApp {
                                 }
                                 ui.separator();
                                 let has_curve = !self.project.active_track().pitch_curve.is_empty();
-                                if ui.add_enabled(has_curve, egui::Button::new(tr(l, "Smooth", "平滑", "滑らか"))).clicked() {
+                                if ui.add_enabled(has_curve, egui::Button::new(tr(l, "Smooth"))).clicked() {
                                     self.smooth_active_pitch_curve();
                                     ui.close_menu();
                                 }
-                                if ui.button(tr(l, "Reset Flat", "重置平直", "フラット化")).clicked() {
+                                if ui.button(tr(l, "Reset Flat")).clicked() {
                                     self.reset_active_pitch();
                                     ui.close_menu();
                                 }
@@ -5221,10 +5508,10 @@ impl eframe::App for StudioApp {
 
                             if pitch_active {
                                 let has_curve = !self.project.active_track().pitch_curve.is_empty();
-                                if ui.add_enabled(has_curve, egui::Button::new(tr(l, "Smooth", "平滑", "滑らか")).small()).clicked() {
+                                if ui.add_enabled(has_curve, egui::Button::new(tr(l, "Smooth")).small()).clicked() {
                                     self.smooth_active_pitch_curve();
                                 }
-                                if ui.add_enabled(has_curve, egui::Button::new(tr(l, "Clear", "清除", "消去")).small()).clicked() {
+                                if ui.add_enabled(has_curve, egui::Button::new(tr(l, "Clear")).small()).clicked() {
                                     self.push_undo();
                                     self.project.active_track_mut().pitch_curve.clear();
                                     self.status_msg = "Cleared PIT curve".into();
@@ -5232,7 +5519,7 @@ impl eframe::App for StudioApp {
                             }
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button(tr(l, "Fit", "居中", "全体")).on_hover_text(tr(l, "Center view on notes", "居中定位音符", "ノートに合わせる")).clicked() {
+                                if ui.small_button(tr(l, "Fit")).on_hover_text(tr(l, "Center view on notes")).clicked() {
                                     self.piano.center_on_notes(&self.project);
                                 }
                                 let zoom_pct = format!("{:.0}%", self.piano.px_per_beat / 118.0 * 100.0);
@@ -5379,8 +5666,6 @@ impl eframe::App for StudioApp {
             let hint = tr(
                 self.lang,
                 "Drop scores, audio, or voicebank ZIP/UAR",
-                "拖放乐谱、音频或声库 ZIP/UAR 压缩包",
-                "ドロップして読込 (.e2s / .mue2s / .mid / 伴奏音声)",
             );
             let pill = Rect::from_center_size(screen.center(), Vec2::new(430.0, 44.0));
             lp.rect_filled(pill, CornerRadius::same(6), theme_bg_panel());
@@ -5389,6 +5674,7 @@ impl eframe::App for StudioApp {
         }
         self.push_live_mix_params();
         self.show_exit_prompt(ctx);
+        self.show_app_update_prompt(ctx);
         self.show_install_dialogs(ctx);
 
         // Keep a silent AI preview current after opening a project or editing it.
@@ -5454,6 +5740,10 @@ fn decode_avatar_rgba(path: &std::path::Path, size: u32) -> Option<(Vec<u8>, [us
 }
 
 fn find_model_avatar(dir: &Path) -> Option<PathBuf> {
+    let (_, configured_avatar, configured_portrait) = read_voicebank_yaml(dir);
+    if configured_avatar.is_some() {
+        return configured_avatar;
+    }
     let candidates = [dir, dir.parent().unwrap_or(dir)];
     for root in candidates {
         for name in ["avatar.png", "avatar.jpg", "icon.png", "icon.bmp", "cover.png", "portrait.png", "portrait.jpg"] {
@@ -5463,7 +5753,7 @@ fn find_model_avatar(dir: &Path) -> Option<PathBuf> {
             }
         }
     }
-    None
+    configured_portrait
 }
 
 fn voice_avatar_row(
@@ -5587,6 +5877,7 @@ fn install_cjk_fonts(ctx: &egui::Context) {
         ("cjk_jp", r"C:\Windows\Fonts\YuGothM.ttc"),
         ("cjk_meiryo", r"C:\Windows\Fonts\meiryo.ttc"),
         ("cjk_simhei", r"C:\Windows\Fonts\simhei.ttf"),
+        ("cjk_noto_linux", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
     ];
     let mut loaded_names = Vec::new();
     for (name, path) in candidates {

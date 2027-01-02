@@ -40,9 +40,9 @@ impl FollowMode {
 
     pub fn label_i18n(self, lang: Lang) -> &'static str {
         match self {
-            Self::SmoothCenter => tr(lang, "Follow: Lock", "跟随: 锁定", "追従: 固定"),
-            Self::Page => tr(lang, "Follow: Page", "跟随: 翻页", "追従: 頁"),
-            Self::Off => tr(lang, "Follow: Off", "跟随: 关", "追従: 切"),
+            Self::SmoothCenter => tr(lang, "Follow: Lock"),
+            Self::Page => tr(lang, "Follow: Page"),
+            Self::Off => tr(lang, "Follow: Off"),
         }
     }
 }
@@ -1376,7 +1376,7 @@ impl PianoRollState {
                         Stroke::new(0.7_f32, Color32::from_rgba_unmultiplied(ring_col.r(), ring_col.g(), ring_col.b(), 55)),
                     );
                     let label = if erasing {
-                        tr(lang, "Eraser", "橡皮擦", "消しゴム").to_string()
+                        tr(lang, "Eraser").to_string()
                     } else {
                         let am = y_to_abs_midi(hp.y);
                         let near = am.round() as i32;
@@ -1426,7 +1426,7 @@ impl PianoRollState {
                                 );
                                 cp.rect_filled(pill_r, CornerRadius::same(3), Color32::from_rgb(22, 24, 28));
                                 cp.rect_stroke(pill_r, CornerRadius::same(3), Stroke::new(1.0_f32, cut_col), StrokeKind::Inside);
-                                cp.text(pill_r.center(), Align2::CENTER_CENTER, tr(lang, "Cut", "切割", "分割"), FontId::proportional(9.5), cut_col);
+                                cp.text(pill_r.center(), Align2::CENTER_CENTER, tr(lang, "Cut"), FontId::proportional(9.5), cut_col);
                             }
                         }
                     }
@@ -2163,39 +2163,39 @@ impl PianoRollState {
                                 ui.separator();
 
                                 if let Some((id, ref lyr, _)) = single_info {
-                                    if menu_btn(ui, tr(lang, "Edit Lyric  F2", "编辑歌词  F2", "歌詞編集  F2"), true, fg).clicked() {
+                                    if menu_btn(ui, tr(lang, "Edit Lyric  F2"), true, fg).clicked() {
                                         self.start_inline_edit(id, lyr);
                                         close_menu = true;
                                     }
                                 }
-                                if menu_btn(ui, tr(lang, "Play Selected", "试听选中", "選択再生"), sel_cnt > 0, Color32::from_rgb(110, 190, 206)).clicked() {
+                                if menu_btn(ui, tr(lang, "Play Selected"), sel_cnt > 0, Color32::from_rgb(110, 190, 206)).clicked() {
                                     out.play_selected = true;
                                     close_menu = true;
                                 }
                                 ui.separator();
-                                if menu_btn(ui, tr(lang, "Cut  Ctrl+X", "剪切  Ctrl+X", "切り取り  Ctrl+X"), sel_cnt > 0, fg).clicked() {
+                                if menu_btn(ui, tr(lang, "Cut  Ctrl+X"), sel_cnt > 0, fg).clicked() {
                                     out.push_undo = true;
                                     self.cut_selected(project);
                                     out.edited = true;
                                     close_menu = true;
                                 }
-                                if menu_btn(ui, tr(lang, "Copy  Ctrl+C", "复制  Ctrl+C", "コピー  Ctrl+C"), sel_cnt > 0, fg).clicked() {
+                                if menu_btn(ui, tr(lang, "Copy  Ctrl+C"), sel_cnt > 0, fg).clicked() {
                                     self.copy_selected(project);
                                     close_menu = true;
                                 }
-                                if menu_btn(ui, tr(lang, "Paste  Ctrl+V", "粘贴  Ctrl+V", "貼付  Ctrl+V"), has_clip, fg).clicked() {
+                                if menu_btn(ui, tr(lang, "Paste  Ctrl+V"), has_clip, fg).clicked() {
                                     out.push_undo = true;
                                     self.paste_at_tick(project, click_tick);
                                     out.edited = true;
                                     close_menu = true;
                                 }
-                                if menu_btn(ui, tr(lang, "Duplicate  Ctrl+D", "复制并后接  Ctrl+D", "複製  Ctrl+D"), sel_cnt > 0, fg).clicked() {
+                                if menu_btn(ui, tr(lang, "Duplicate  Ctrl+D"), sel_cnt > 0, fg).clicked() {
                                     out.push_undo = true;
                                     self.duplicate_selected(project);
                                     out.edited = true;
                                     close_menu = true;
                                 }
-                                if menu_btn(ui, tr(lang, "Split in Half", "一分为二", "2分割"), sel_cnt > 0, fg).clicked() {
+                                if menu_btn(ui, tr(lang, "Split in Half"), sel_cnt > 0, fg).clicked() {
                                     out.push_undo = true;
                                     if self.split_selected(project) > 0 {
                                         out.edited = true;
@@ -2204,7 +2204,7 @@ impl PianoRollState {
                                 }
                                 ui.separator();
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(tr(lang, "Pitch", "移调", "移調")).size(10.5).color(Color32::from_rgb(150, 156, 166)));
+                                    ui.label(RichText::new(tr(lang, "Pitch")).size(10.5).color(Color32::from_rgb(150, 156, 166)));
                                     for (delta, lbl) in [(-12, "-8v"), (-1, "-1"), (1, "+1"), (12, "+8v")] {
                                         if ui.add(egui::Button::new(RichText::new(lbl).monospace().size(10.0)).min_size(Vec2::new(30.0, 20.0))).clicked() {
                                             out.push_undo = true;
@@ -2219,7 +2219,7 @@ impl PianoRollState {
                                         }
                                     }
                                 });
-                                if menu_btn(ui, tr(lang, "Reset Pitch / Vib", "重置音高 / 颤音", "ピッチ/ビブ初期化"), sel_cnt > 0, fg).clicked() {
+                                if menu_btn(ui, tr(lang, "Reset Pitch / Vib"), sel_cnt > 0, fg).clicked() {
                                     out.push_undo = true;
                                     let sel = &self.selected;
                                     for n in &mut project.active_track_mut().notes {
@@ -2232,11 +2232,11 @@ impl PianoRollState {
                                     close_menu = true;
                                 }
                                 ui.separator();
-                                if menu_btn(ui, tr(lang, "Select All  Ctrl+A", "全选  Ctrl+A", "すべて選択  Ctrl+A"), true, fg).clicked() {
+                                if menu_btn(ui, tr(lang, "Select All  Ctrl+A"), true, fg).clicked() {
                                     self.select_all(project);
                                     close_menu = true;
                                 }
-                                if menu_btn(ui, tr(lang, "Delete  Del", "删除  Del", "削除  Del"), sel_cnt > 0, Color32::from_rgb(220, 118, 118)).clicked() {
+                                if menu_btn(ui, tr(lang, "Delete  Del"), sel_cnt > 0, Color32::from_rgb(220, 118, 118)).clicked() {
                                     out.push_undo = true;
                                     let sel = &self.selected;
                                     project.active_track_mut().notes.retain(|n| !sel.contains(&n.id));
@@ -2245,7 +2245,7 @@ impl PianoRollState {
                                     close_menu = true;
                                 }
                             } else {
-                                if menu_btn(ui, tr(lang, "Add Note Here", "在此添加音符", "ここにノート追加"), true, fg).clicked() {
+                                if menu_btn(ui, tr(lang, "Add Note Here"), true, fg).clicked() {
                                     let dur = self.snap_ticks(project.resolution).max(240);
                                     out.push_undo = true;
                                     let id = project.alloc_note_id();
@@ -2258,14 +2258,14 @@ impl PianoRollState {
                                     self.active_key_midi = Some((click_midi, now));
                                     close_menu = true;
                                 }
-                                if menu_btn(ui, tr(lang, "Paste Here  Ctrl+V", "粘贴到此  Ctrl+V", "ここに貼付  Ctrl+V"), has_clip, fg).clicked() {
+                                if menu_btn(ui, tr(lang, "Paste Here  Ctrl+V"), has_clip, fg).clicked() {
                                     out.push_undo = true;
                                     self.paste_at_tick(project, click_tick);
                                     out.edited = true;
                                     close_menu = true;
                                 }
                                 ui.separator();
-                                if menu_btn(ui, tr(lang, "Select All  Ctrl+A", "全选  Ctrl+A", "すべて選択  Ctrl+A"), true, fg).clicked() {
+                                if menu_btn(ui, tr(lang, "Select All  Ctrl+A"), true, fg).clicked() {
                                     self.select_all(project);
                                     close_menu = true;
                                 }

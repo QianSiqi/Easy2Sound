@@ -352,13 +352,13 @@ impl ArrangementState {
         {
             let mut add_rect_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_top.shrink2(Vec2::new(8.0, 1.0))));
             add_rect_ui.horizontal_centered(|ui| {
-                ui.label(RichText::new(tr(lang, "Tracks", "音轨", "トラック")).strong().size(11.0).color(theme_text_secondary()));
+                ui.label(RichText::new(tr(lang, "Tracks")).strong().size(11.0).color(theme_text_secondary()));
                 ui.add_space(4.0);
                 let total_t = project.tracks.len() + project.audio_tracks.len();
                 ui.label(RichText::new(format!("({total_t})")).monospace().size(10.0).color(theme_text_muted()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add(egui::Button::new(RichText::new("+").size(12.0).color(theme_text_primary())).min_size(Vec2::new(20.0, 16.0)))
-                        .on_hover_text(tr(lang, "Add vocal track", "新增人声音轨", "ボーカルトラック追加"))
+                        .on_hover_text(tr(lang, "Add vocal track"))
                         .clicked()
                     {
                         out.push_undo = true;
@@ -374,7 +374,7 @@ impl ArrangementState {
                         out.changed_active_track = true;
                     }
                     if ui.add(egui::Button::new(RichText::new("♪+").size(10.5).color(ACCENT_SAGE)).min_size(Vec2::new(24.0, 16.0)))
-                        .on_hover_text(tr(lang, "Import audio track (BGM)", "导入伴奏音频轨", "伴奏オーディオ読込"))
+                        .on_hover_text(tr(lang, "Import audio track (BGM)"))
                         .clicked()
                     {
                         out.request_import_audio = true;
@@ -472,8 +472,6 @@ impl ArrangementState {
             .on_hover_text(tr(
                 lang,
                 "Click/drag to scrub · Double-click to edit BPM at position",
-                "单击/拖动定位走带 · 双击刻度线编辑该处 BPM",
-                "クリック/ドラッグで再生位置 · ダブルクリックでBPM編集",
             ));
         if ruler_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -687,7 +685,7 @@ impl ArrangementState {
                             lp.text(
                                 Pos2::new(lane_rect.left() + 10.0, lane_rect.center().y),
                                 Align2::LEFT_CENTER,
-                                tr(lang, "Empty", "空", "空"),
+                                tr(lang, "Empty"),
                                 FontId::proportional(10.0),
                                 theme_text_muted(),
                             );
@@ -978,7 +976,7 @@ impl ArrangementState {
                                 && voicebanks.iter().any(|v| v.name == trk.singer_name);
                             let raw_short: String = trk.singer_name.chars().take(12).collect();
                             let combo_label = if trk.singer_name.is_empty() {
-                                tr(lang, "Select voice", "选择声库", "音源を選択").to_string()
+                                tr(lang, "Select voice").to_string()
                             } else if is_ai_selected {
                                 format!("[AI] {raw_short}")
                             } else if is_utau_selected {
@@ -991,14 +989,14 @@ impl ArrangementState {
                                 .width(150.0)
                                 .show_ui(ui, |ui| {
                                     ui.label(
-                                        RichText::new(tr(lang, "AI Models", "AI 声库", "AI モデル"))
+                                        RichText::new(tr(lang, "AI Models"))
                                             .size(9.5)
                                             .strong()
                                             .color(theme_accent()),
                                     );
                                     if acoustic_models.is_empty() {
                                         ui.label(
-                                            RichText::new(tr(lang, "  (None detected)", "  （未检测到 AI 模型）", "  （未検出）"))
+                                            RichText::new(tr(lang, "  (None detected)"))
                                                 .size(9.5)
                                                 .color(theme_text_muted()),
                                         );
@@ -1013,14 +1011,14 @@ impl ArrangementState {
                                     }
                                     ui.separator();
                                     ui.label(
-                                        RichText::new(tr(lang, "UTAU Voicebanks", "UTAU 声库", "UTAU 音源"))
+                                        RichText::new(tr(lang, "UTAU Voicebanks"))
                                             .size(9.5)
                                             .strong()
                                             .color(ACCENT_AMBER),
                                     );
                                     if voicebanks.is_empty() {
                                         ui.label(
-                                            RichText::new(tr(lang, "  (None detected)", "  （未检测到 UTAU 声库）", "  （未検出）"))
+                                            RichText::new(tr(lang, "  (None detected)"))
                                                 .size(9.5)
                                                 .color(theme_text_muted()),
                                         );
@@ -1049,7 +1047,7 @@ impl ArrangementState {
                                     true,
                                     ACCENT_AMBER,
                                     pan_txt,
-                                    tr(lang, "Pan (dbl-click C)", "声像（双击归中）", "パン（複クリックでC）"),
+                                    tr(lang, "Pan (dbl-click C)"),
                                 );
                                 ui.label(RichText::new("P").monospace().size(9.0).color(theme_text_muted()));
                                 ui.add_space(2.0);
@@ -1064,7 +1062,7 @@ impl ArrangementState {
                                     false,
                                     accent,
                                     vol_txt,
-                                    tr(lang, "Vol (dbl-click 0dB)", "音量（双击归零）", "音量（複クリックで0dB）"),
+                                    tr(lang, "Vol (dbl-click 0dB)"),
                                 );
                                 ui.label(RichText::new("V").monospace().size(9.0).color(theme_text_muted()));
                             });
@@ -1192,7 +1190,7 @@ impl ArrangementState {
                         lp.text(
                             Pos2::new(lane_rect.left() + 10.0, lane_rect.center().y),
                             Align2::LEFT_CENTER,
-                            tr(lang, "Loading audio...", "正在解码伴奏...", "伴奏読込中..."),
+                            tr(lang, "Loading audio..."),
                             FontId::proportional(10.0),
                             theme_text_muted(),
                         );
@@ -1233,7 +1231,7 @@ impl ArrangementState {
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.add(egui::Button::new(RichText::new("×").size(12.0).color(theme_text_muted())).frame(false))
-                                    .on_hover_text(tr(lang, "Remove audio track", "移除伴奏轨", "伴奏削除"))
+                                    .on_hover_text(tr(lang, "Remove audio track"))
                                     .clicked()
                                 {
                                     remove_audio_idx = Some(ai);
@@ -1261,7 +1259,7 @@ impl ArrangementState {
                                     .speed(0.05)
                                     .suffix("s")
                                     .fixed_decimals(2),
-                            ).on_hover_text(tr(lang, "Start offset (dbl-click 0)", "起始偏移秒（双击归零）", "開始オフセット（複クリックで0）"));
+                            ).on_hover_text(tr(lang, "Start offset (dbl-click 0)"));
                             if off_dv.changed() {
                                 at.offset_ms = (off_s * 1000.0).max(0.0);
                             }
@@ -1281,7 +1279,7 @@ impl ArrangementState {
                                     true,
                                     ACCENT_AMBER,
                                     pan_txt,
-                                    tr(lang, "Pan (dbl-click C)", "声像（双击归中）", "パン（複クリックでC）"),
+                                    tr(lang, "Pan (dbl-click C)"),
                                 );
                                 ui.label(RichText::new("P").monospace().size(9.0).color(theme_text_muted()));
                                 ui.add_space(2.0);
@@ -1295,7 +1293,7 @@ impl ArrangementState {
                                     false,
                                     accent,
                                     vol_txt,
-                                    tr(lang, "Vol (dbl-click -3dB)", "音量（双击恢复-3dB）", "音量（複クリックで-3dB）"),
+                                    tr(lang, "Vol (dbl-click -3dB)"),
                                 );
                                 ui.label(RichText::new("V").monospace().size(9.0).color(theme_text_muted()));
                             });
@@ -1359,10 +1357,10 @@ impl ArrangementState {
                                     dv.request_focus();
                                     edit.focus_req = false;
                                 }
-                                if ui.add(egui::Button::new(RichText::new(tr(lang, "OK", "定", "可")).size(9.5)).min_size(Vec2::new(24.0, 18.0))).clicked() {
+                                if ui.add(egui::Button::new(RichText::new(tr(lang, "OK")).size(9.5)).min_size(Vec2::new(24.0, 18.0))).clicked() {
                                     do_apply = true;
                                 }
-                                if exists_marker && ui.add(egui::Button::new(RichText::new(tr(lang, "Del", "删", "削")).size(9.5).color(Color32::from_rgb(220, 128, 128))).min_size(Vec2::new(22.0, 18.0))).clicked() {
+                                if exists_marker && ui.add(egui::Button::new(RichText::new(tr(lang, "Del")).size(9.5).color(Color32::from_rgb(220, 128, 128))).min_size(Vec2::new(22.0, 18.0))).clicked() {
                                     do_delete = true;
                                 }
                                 if ui.add(egui::Button::new(RichText::new("×").size(10.5).color(theme_text_muted())).frame(false)).clicked() {

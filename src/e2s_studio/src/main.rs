@@ -14,6 +14,7 @@ mod project;
 mod synth;
 mod theme;
 mod tracks_panel;
+mod update;
 mod voicebank;
 
 use eframe::egui;

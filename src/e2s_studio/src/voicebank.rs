@@ -129,9 +129,11 @@ fn read_character_txt(dir: &Path) -> (Option<String>, Option<String>) {
 /// Priority: character.txt `image=` -> character.yaml `image:` -> common icon files -> `portrait:`.
 fn find_avatar_path(
     dir: &Path,
+    config_avatar: Option<PathBuf>,
     char_txt_image: Option<PathBuf>,
     yaml_portrait: Option<PathBuf>,
 ) -> Option<PathBuf> {
+    if config_avatar.is_some() { return config_avatar; }
     if char_txt_image.is_some() {
         return char_txt_image;
     }
@@ -220,6 +222,17 @@ fn read_character_yaml(dir: &Path) -> (Option<String>, Vec<SubbankColor>, Option
     (name, colors, portrait_path, portrait_opacity)
 }
 
+pub(crate) fn read_voicebank_yaml(dir: &Path) -> (Option<String>, Option<PathBuf>, Option<PathBuf>) {
+    let Ok(text) = read_text_auto(&dir.join("voicebank.yaml")) else { return (None, None, None); };
+    let Ok(docs) = YamlLoader::load_from_str(&text) else { return (None, None, None); };
+    let Some(root) = docs.first().and_then(|d| d.as_hash()) else { return (None, None, None); };
+    let get_path = |key: &str| root.get(&Yaml::String(key.into())).and_then(|v| v.as_str())
+        .map(str::trim).filter(|v| !v.is_empty()).map(|v| dir.join(v.replace('\\', "/"))).filter(|p| p.is_file());
+    let name = root.get(&Yaml::String("name".into())).and_then(|v| v.as_str())
+        .map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned);
+    (name, get_path("avatar"), get_path("portrait"))
+}
+
 pub fn default_voicebank_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let installed = crate::install::user_data_dir().join("Singers-utau");
@@ -263,6 +276,7 @@ pub fn scan_voicebanks(search_dirs: &[PathBuf]) -> Vec<VoicebankSummary> {
             }
             let is_vb = p.join("character.txt").is_file()
                 || p.join("character.yaml").is_file()
+                || p.join("voicebank.yaml").is_file()
                 || has_oto_recursive(&p, 3);
             if !is_vb {
                 continue;
@@ -273,13 +287,14 @@ pub fn scan_voicebanks(search_dirs: &[PathBuf]) -> Vec<VoicebankSummary> {
             }
             let (name_txt, _, image_txt) = read_character_txt_fields(&p);
             let (name_yaml, _, portrait_yaml, _) = read_character_yaml(&p);
-            let avatar_path = find_avatar_path(&p, image_txt, portrait_yaml);
+            let (config_name, config_avatar, config_portrait) = read_voicebank_yaml(&p);
+            let avatar_path = find_avatar_path(&p, config_avatar, image_txt, config_portrait.or(portrait_yaml));
             let fallback = p
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "Voicebank".into());
             out.push(VoicebankSummary {
-                name: name_txt.or(name_yaml).unwrap_or(fallback),
+                name: config_name.or(name_txt).or(name_yaml).unwrap_or(fallback),
                 root_dir: p,
                 avatar_path,
             });
@@ -360,6 +375,7 @@ impl Voicebank {
         }
         let (name_txt, author_opt) = read_character_txt(dir);
         let (name_yaml, yaml_colors, portrait_path, portrait_opacity) = read_character_yaml(dir);
+        let (config_name, _config_avatar, config_portrait) = read_voicebank_yaml(dir);
         let fallback_name = dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -483,14 +499,14 @@ impl Voicebank {
         }
 
         Ok(Voicebank {
-            name: name_txt.or(name_yaml).unwrap_or(fallback_name),
+            name: config_name.or(name_txt).or(name_yaml).unwrap_or(fallback_name),
             author: author_opt.unwrap_or_default(),
             root_dir: dir.to_path_buf(),
             entries,
             entries_lower,
             prefix_map,
             color_options,
-            portrait_path,
+            portrait_path: config_portrait.or(portrait_path),
             portrait_opacity,
         })
     }

@@ -355,14 +355,14 @@ impl ParamLaneState {
 
                     ui.separator();
                     if param_tool_icon_btn(ui, ParamTool::Brush, self.tool == ParamTool::Brush)
-                        .on_hover_text(tr(lang, "Brush (freehand)", "画笔（自由绘制）", "ブラシ（フリーハンド）"))
+                        .on_hover_text(tr(lang, "Brush (freehand)"))
                         .clicked()
                     {
                         self.tool = ParamTool::Brush;
                         self.line_anchor = None;
                     }
                     if param_tool_icon_btn(ui, ParamTool::Line, self.tool == ParamTool::Line)
-                        .on_hover_text(tr(lang, "Line (ramp)", "直线（斜坡）", "直線（ランプ）"))
+                        .on_hover_text(tr(lang, "Line (ramp)"))
                         .clicked()
                     {
                         self.tool = ParamTool::Line;
@@ -372,10 +372,10 @@ impl ParamLaneState {
                     if self.active == ParamKind::Pitch {
                         ui.separator();
                         let rng_lbl = if self.pitch_range_cents <= 450.0 { "±4st" } else { "±12st" };
-                        if ui.small_button(rng_lbl).on_hover_text(tr(lang, "Toggle pitch range", "切换音高范围", "範囲切替")).clicked() {
+                        if ui.small_button(rng_lbl).on_hover_text(tr(lang, "Toggle pitch range")).clicked() {
                             self.pitch_range_cents = if self.pitch_range_cents <= 450.0 { 1200.0 } else { 400.0 };
                         }
-                        if ui.small_button(tr(lang, "Smooth", "平滑", "滑らか")).clicked() {
+                        if ui.small_button(tr(lang, "Smooth")).clicked() {
                             let range = selected_or_full_range(project.active_track(), &piano.selected);
                             if let Some((t0, t1)) = range {
                                 out.push_undo = true;
@@ -383,11 +383,11 @@ impl ParamLaneState {
                                 out.edited = true;
                             }
                         }
-                        if ui.small_button(tr(lang, "Auto", "自动", "自動")).on_hover_text(tr(lang, "Generate natural Auto-Pitch", "生成自然自动音高", "自然ピッチ自動生成")).clicked() {
+                        if ui.small_button(tr(lang, "Auto")).on_hover_text(tr(lang, "Generate natural Auto-Pitch")).clicked() {
                             out.trigger_auto_pitch = true;
                         }
                         let jump_btn = egui::Button::new(
-                            RichText::new(tr(lang, "Edit PIT", "直绘音高", "直接描画")).size(10.5).color(Color32::from_rgb(20, 22, 25)),
+                            RichText::new(tr(lang, "Edit PIT")).size(10.5).color(Color32::from_rgb(20, 22, 25)),
                         )
                         .fill(ACCENT_PITCH)
                         .stroke(Stroke::NONE);
@@ -397,7 +397,7 @@ impl ParamLaneState {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button(tr(lang, "Reset", "重置", "初期化")).clicked() {
+                        if ui.small_button(tr(lang, "Reset")).clicked() {
                             out.push_undo = true;
                             let k = self.active;
                             let trk = project.active_track_mut();
@@ -412,7 +412,7 @@ impl ParamLaneState {
                             out.edited = true;
                         }
                         if ui
-                            .add_enabled(!piano.selected.is_empty(), egui::Button::new(RichText::new(tr(lang, "Reset Sel", "重置选中", "選択解除")).size(10.5)))
+                            .add_enabled(!piano.selected.is_empty(), egui::Button::new(RichText::new(tr(lang, "Reset Sel")).size(10.5)))
                             .clicked()
                         {
                             out.push_undo = true;
