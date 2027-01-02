@@ -261,6 +261,10 @@ pub fn import_midi(path: &Path) -> Result<Project, String> {
             flags: String::new(),
             notes,
             pitch_curve: BTreeMap::new(),
+            dyn_curve: BTreeMap::new(),
+            bre_curve: BTreeMap::new(),
+            ten_curve: BTreeMap::new(),
+            gen_curve: BTreeMap::new(),
             segment_cuts: Vec::new(),
         });
     }

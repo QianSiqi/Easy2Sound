@@ -28,6 +28,7 @@ pub struct NoteRenderPlan {
     pub velocity: f32,
     pub note_gain: f32,
     pub prev_note_gain: f32,
+    pub dyn_env: Option<Vec<(f32, f32)>>,
     pub connected_prev: bool,
     pub xfade_pitch_midi: f32,
     pub flags: String,
@@ -58,6 +59,7 @@ pub struct RenderedNoteClip {
     pub fade_out_ms: f32,
     pub note_gain: f32,
     pub prev_note_gain: f32,
+    pub dyn_env: Option<Vec<(f32, f32)>>,
     pub gain_ramp_ms: f32,
     pub phase_shift_samp: isize,
     pub fade_in_corr: f32,
@@ -543,8 +545,33 @@ pub fn build_track_render_plans(
 
         let note_bpm = project.bpm_at_tick(note.pos_tick);
         let pb = build_pitchbend_cents(track, i, note_bpm, project.resolution, total_render_ms, raw_pre[k]);
-        let flags = note.effective_flags(&track.flags);
+        let t0 = note.pos_tick;
+        let t1 = note.pos_tick + note.dur_tick;
+        let bre_ov = Track::sample_curve_mean(&track.bre_curve, t0, t1);
+        let ten_ov = Track::sample_curve_mean(&track.ten_curve, t0, t1);
+        let gen_ov = Track::sample_curve_mean(&track.gen_curve, t0, t1);
+        let flags = note.effective_flags_with_expr(&track.flags, bre_ov, ten_ov, gen_ov);
         let note_gain = (note.dynamics / 100.0).clamp(0.05, 2.0);
+        let dyn_env = if !track.dyn_curve.is_empty() {
+            let steps = 20usize;
+            let mut hit = false;
+            let mut env = Vec::with_capacity(steps + 1);
+            for s in 0..=steps {
+                let u = s as f32 / steps as f32;
+                let ms = clip_start[k] + clip_dur_ms * u;
+                let tick = project.ms_to_tick(ms) as f32;
+                let g = if let Some(v) = Track::eval_curve_opt(&track.dyn_curve, tick) {
+                    hit = true;
+                    (v / 100.0).clamp(0.0, 2.5)
+                } else {
+                    note_gain
+                };
+                env.push((clip_dur_ms * u, g));
+            }
+            if hit { Some(env) } else { None }
+        } else {
+            None
+        };
         let prev_note_gain = if k > 0 && connected_prev[k] {
             (track.notes[active_indices[k - 1]].dynamics / 100.0).clamp(0.05, 2.0)
         } else {
@@ -580,6 +607,7 @@ pub fn build_track_render_plans(
             velocity: note.velocity,
             note_gain,
             prev_note_gain,
+            dyn_env,
             connected_prev: connected_prev[k],
             xfade_pitch_midi,
             flags,
@@ -759,6 +787,7 @@ fn make_rendered_clip(pcm_arc: Arc<Vec<f32>>, plan: &NoteRenderPlan) -> Rendered
         fade_out_ms: plan.fade_out_ms,
         note_gain: plan.note_gain,
         prev_note_gain: plan.prev_note_gain,
+        dyn_env: plan.dyn_env.clone(),
         gain_ramp_ms: if plan.connected_prev { plan.effective_preutter_ms } else { 0.0 },
         phase_shift_samp: 0,
         fade_in_corr: 0.0,
@@ -766,6 +795,28 @@ fn make_rendered_clip(pcm_arc: Arc<Vec<f32>>, plan: &NoteRenderPlan) -> Rendered
         fade_in_connected: plan.fade_in_connected,
         fade_out_connected: plan.fade_out_connected,
     }
+}
+
+#[inline]
+fn eval_dyn_env(env: &[(f32, f32)], t_ms: f32, fallback: f32) -> f32 {
+    if env.is_empty() {
+        return fallback;
+    }
+    if t_ms <= env[0].0 {
+        return env[0].1;
+    }
+    let last = env[env.len() - 1];
+    if t_ms >= last.0 {
+        return last.1;
+    }
+    for w in env.windows(2) {
+        if t_ms >= w[0].0 && t_ms <= w[1].0 {
+            let span = (w[1].0 - w[0].0).max(1e-4);
+            let u = ((t_ms - w[0].0) / span).clamp(0.0, 1.0);
+            return w[0].1 + (w[1].1 - w[0].1) * u;
+        }
+    }
+    fallback
 }
 
 /// 独奏句首/句尾自然淡入淡出曲线（无重叠时使用平滑释放，避免等功率增益抬高造成突兀收尾）
@@ -817,7 +868,9 @@ pub fn mix_rendered_notes(
         let ramp_n = (item.gain_ramp_ms * sr as f32 / 1000.0).round() as usize;
 
         for (i, &sample) in sliced.iter().enumerate() {
-            let mut g = if ramp_n > 0 && i < ramp_n {
+            let mut g = if let Some(env) = &item.dyn_env {
+                eval_dyn_env(env, i as f32 * 1000.0 / sr as f32, item.note_gain)
+            } else if ramp_n > 0 && i < ramp_n {
                 let ru = (i as f32 + 0.5) / ramp_n as f32;
                 let s = 0.5 * (1.0 - (pi * ru).cos());
                 item.prev_note_gain + (item.note_gain - item.prev_note_gain) * s
@@ -988,7 +1041,9 @@ pub fn mix_tracks_stereo_slice_with_audio(
 
             for gf in ov0..ov1 {
                 let i = gf - clip_f0;
-                let mut g = if ramp_n > 0 && i < ramp_n {
+                let mut g = if let Some(env) = &item.dyn_env {
+                    eval_dyn_env(env, i as f32 * 1000.0 / sr as f32, item.note_gain)
+                } else if ramp_n > 0 && i < ramp_n {
                     let ru = (i as f32 + 0.5) / ramp_n as f32;
                     let s = 0.5 * (1.0 - (pi * ru).cos());
                     item.prev_note_gain + (item.note_gain - item.prev_note_gain) * s
@@ -1401,6 +1456,7 @@ impl SynthWorker {
                                                 fade_out_ms: rc.fade_out_ms,
                                                 note_gain: rc.note_gain,
                                                 prev_note_gain: rc.prev_note_gain,
+                                                dyn_env: rc.dyn_env.clone(),
                                                 gain_ramp_ms: rc.gain_ramp_ms,
                                                 phase_shift_samp: rc.phase_shift_samp,
                                                 fade_in_corr: rc.fade_in_corr,

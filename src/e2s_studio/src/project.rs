@@ -131,16 +131,27 @@ impl Note {
 
     /// 合并音轨/音符手动 flags 与结构化表情参数（全默认时不生成 Hb/Ht，避免无谓触发 HN-SEP）
     pub fn effective_flags(&self, track_flags: &str) -> String {
+        self.effective_flags_with_expr(track_flags, None, None, None)
+    }
+
+    /// 合并 flags，支持连续参数曲线采样值覆盖（BRE=0..100 偏移、TEN=-100..100、GEN=-300..300）
+    pub fn effective_flags_with_expr(
+        &self,
+        track_flags: &str,
+        bre_ov: Option<f32>,
+        ten_ov: Option<f32>,
+        gen_ov: Option<f32>,
+    ) -> String {
         let mut out = format!("{}{}", track_flags.trim(), self.flags.trim());
-        let g = self.gender_g.round() as i32;
+        let g = gen_ov.unwrap_or(self.gender_g).round() as i32;
         if g != 0 && !out.contains('g') {
             out.push_str(&format!("g{g}"));
         }
-        let hb = self.breath_hb.round() as i32;
+        let hb = bre_ov.map(|v| 100.0 + v).unwrap_or(self.breath_hb).round() as i32;
         if hb != 100 && !out.contains("Hb") {
             out.push_str(&format!("Hb{hb}"));
         }
-        let ht = self.tension_ht.round() as i32;
+        let ht = ten_ov.unwrap_or(self.tension_ht).round() as i32;
         if ht != 0 && !out.contains("Ht") {
             out.push_str(&format!("Ht{ht}"));
         }
@@ -161,6 +172,10 @@ pub struct Track {
     pub flags: String,
     pub notes: Vec<Note>,
     pub pitch_curve: BTreeMap<i64, f32>,
+    pub dyn_curve: BTreeMap<i64, f32>,
+    pub bre_curve: BTreeMap<i64, f32>,
+    pub ten_curve: BTreeMap<i64, f32>,
+    pub gen_curve: BTreeMap<i64, f32>,
     pub segment_cuts: Vec<i64>,
 }
 
@@ -178,12 +193,92 @@ impl Default for Track {
             flags: String::new(),
             notes: Vec::new(),
             pitch_curve: BTreeMap::new(),
+            dyn_curve: BTreeMap::new(),
+            bre_curve: BTreeMap::new(),
+            ten_curve: BTreeMap::new(),
+            gen_curve: BTreeMap::new(),
             segment_cuts: Vec::new(),
         }
     }
 }
 
 impl Track {
+    /// Linearly sample a sparse 5-tick parameter curve; returns `None` outside drawn spans.
+    pub fn eval_curve_opt(curve: &BTreeMap<i64, f32>, tick: f32) -> Option<f32> {
+        if curve.is_empty() {
+            return None;
+        }
+        let t_floor = tick.floor() as i64;
+        let t_ceil = tick.ceil() as i64;
+        let prev = curve.range(..=t_floor).next_back();
+        let next = curve.range(t_ceil..).next();
+        match (prev, next) {
+            (Some((&t0, &y0)), Some((&t1, &y1))) => {
+                if t0 == t1 {
+                    Some(y0)
+                } else {
+                    Some(y0 + (y1 - y0) * ((tick - t0 as f32) / (t1 - t0) as f32))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn draw_curve_stroke(
+        curve: &mut BTreeMap<i64, f32>,
+        tick0: i64,
+        v0: f32,
+        tick1: i64,
+        v1: f32,
+        lo: f32,
+        hi: f32,
+    ) {
+        let g = PITCH_GRID_TICKS as f32;
+        let t0 = ((tick0 as f32 / g).round() as i64 * PITCH_GRID_TICKS).max(0);
+        let t1 = ((tick1 as f32 / g).round() as i64 * PITCH_GRID_TICKS).max(0);
+        let (ta, va, tb, vb) = if t0 <= t1 { (t0, v0, t1, v1) } else { (t1, v1, t0, v0) };
+        let mut t = ta;
+        while t <= tb {
+            let v = if tb == ta {
+                vb
+            } else {
+                va + (vb - va) * ((t - ta) as f32 / (tb - ta) as f32)
+            };
+            curve.insert(t, v.clamp(lo, hi));
+            t += PITCH_GRID_TICKS;
+        }
+    }
+
+    pub fn erase_curve_range(curve: &mut BTreeMap<i64, f32>, tick0: i64, tick1: i64) {
+        if curve.is_empty() {
+            return;
+        }
+        let g = PITCH_GRID_TICKS as f32;
+        let ta = ((tick0.min(tick1) as f32 / g).floor() as i64 * PITCH_GRID_TICKS).max(0);
+        let tb = ((tick0.max(tick1) as f32 / g).ceil() as i64 * PITCH_GRID_TICKS).max(ta);
+        let keys: Vec<i64> = curve.range(ta..=tb).map(|(&k, _)| k).collect();
+        for k in keys {
+            curve.remove(&k);
+        }
+    }
+
+    pub fn sample_curve_mean(curve: &BTreeMap<i64, f32>, t0: i64, t1: i64) -> Option<f32> {
+        if curve.is_empty() || t1 <= t0 {
+            return None;
+        }
+        let samples = 12usize;
+        let mut sum = 0.0f32;
+        let mut count = 0usize;
+        for i in 0..=samples {
+            let u = i as f32 / samples as f32;
+            let t = t0 as f32 + (t1 - t0) as f32 * u;
+            if let Some(v) = Self::eval_curve_opt(curve, t) {
+                sum += v;
+                count += 1;
+            }
+        }
+        if count > 0 { Some(sum / count as f32) } else { None }
+    }
     /// 线性插值评估指定 tick 处的自由音高偏移（cents，超出绘制范围返回 0.0）
     pub fn eval_pitch_dev_cents(&self, tick: f32) -> f32 {
         if self.pitch_curve.is_empty() {
@@ -538,6 +633,10 @@ impl Project {
                 flags: String::new(),
                 notes,
                 pitch_curve: BTreeMap::new(),
+                dyn_curve: BTreeMap::new(),
+                bre_curve: BTreeMap::new(),
+                ten_curve: BTreeMap::new(),
+                gen_curve: BTreeMap::new(),
                 segment_cuts: Vec::new(),
             }],
             audio_tracks: Vec::new(),
@@ -575,6 +674,10 @@ impl Project {
             flags: String::new(),
             notes: Vec::new(),
             pitch_curve: BTreeMap::new(),
+            dyn_curve: BTreeMap::new(),
+            bre_curve: BTreeMap::new(),
+            ten_curve: BTreeMap::new(),
+            gen_curve: BTreeMap::new(),
             segment_cuts: Vec::new(),
         });
         self.active_track = idx;
@@ -1019,5 +1122,16 @@ mod tests {
         assert_eq!(p.tempo_map.len(), 1);
         assert!((p.tick_to_ms(1920) - 1000.0).abs() < 0.1);
         assert!((p.tick_to_ms(2880) - 3000.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn param_curve_eval_and_erase() {
+        let mut c = BTreeMap::new();
+        Track::draw_curve_stroke(&mut c, 0, 50.0, 100, 150.0, 0.0, 200.0);
+        assert!((Track::eval_curve_opt(&c, 50.0).unwrap() - 100.0).abs() < 0.01);
+        assert!((Track::sample_curve_mean(&c, 0, 100).unwrap() - 100.0).abs() < 0.01);
+        assert!(Track::eval_curve_opt(&c, 200.0).is_none());
+        Track::erase_curve_range(&mut c, 0, 100);
+        assert!(c.is_empty());
     }
 }

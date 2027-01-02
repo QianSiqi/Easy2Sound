@@ -151,10 +151,33 @@ impl ParamKind {
         }
     }
 
+    fn curve_ref(self, track: &Track) -> Option<&std::collections::BTreeMap<i64, f32>> {
+        match self {
+            ParamKind::Dynamics => Some(&track.dyn_curve),
+            ParamKind::Breath => Some(&track.bre_curve),
+            ParamKind::Tension => Some(&track.ten_curve),
+            ParamKind::Gender => Some(&track.gen_curve),
+            _ => None,
+        }
+    }
+
+    fn curve_mut(self, track: &mut Track) -> Option<&mut std::collections::BTreeMap<i64, f32>> {
+        match self {
+            ParamKind::Dynamics => Some(&mut track.dyn_curve),
+            ParamKind::Breath => Some(&mut track.bre_curve),
+            ParamKind::Tension => Some(&mut track.ten_curve),
+            ParamKind::Gender => Some(&mut track.gen_curve),
+            _ => None,
+        }
+    }
+
     fn has_edits(self, track: &Track) -> bool {
         if self == ParamKind::Pitch {
             return !track.pitch_curve.is_empty()
                 || track.notes.iter().any(|n| !is_sil_note(n) && n.pitch_points.iter().any(|p| p.y_cents.abs() > 0.5));
+        }
+        if self.curve_ref(track).is_some_and(|c| !c.is_empty()) {
+            return true;
         }
         let (_, _, def) = self.range_and_default();
         track.notes.iter().any(|n| !is_sil_note(n) && (self.get(n) - def).abs() > 0.5)
@@ -380,6 +403,8 @@ impl ParamLaneState {
                             let trk = project.active_track_mut();
                             if k == ParamKind::Pitch {
                                 trk.pitch_curve.clear();
+                            } else if let Some(c) = k.curve_mut(trk) {
+                                c.clear();
                             }
                             for n in &mut trk.notes {
                                 if !is_sil_note(n) { k.reset(n); }
@@ -394,7 +419,7 @@ impl ParamLaneState {
                             let k = self.active;
                             let sel = &piano.selected;
                             let trk = project.active_track_mut();
-                            if k == ParamKind::Pitch {
+                            if k == ParamKind::Pitch || k.curve_ref(trk).is_some() {
                                 let spans: Vec<(i64, i64)> = trk
                                     .notes
                                     .iter()
@@ -402,7 +427,11 @@ impl ParamLaneState {
                                     .map(|n| (n.pos_tick - 60, n.pos_tick + n.dur_tick + 60))
                                     .collect();
                                 for (t0, t1) in spans {
-                                    trk.erase_pitch_range(t0, t1);
+                                    if k == ParamKind::Pitch {
+                                        trk.erase_pitch_range(t0, t1);
+                                    } else if let Some(c) = k.curve_mut(trk) {
+                                        Track::erase_curve_range(c, t0, t1);
+                                    }
                                 }
                             }
                             for n in &mut trk.notes {
@@ -639,10 +668,41 @@ impl ParamLaneState {
                     );
                 }
             }
+            // Continuous automation curve overlay for DYN / BRE / TEN / GEN
+            if let Some(curve) = self.active.curve_ref(track_ref) {
+                if !curve.is_empty() {
+                    let vis_steps = ((canvas_rect.width() / 3.0).ceil().max(16.0) as usize).min(720);
+                    let area_fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44);
+                    let mut seg: Vec<Pos2> = Vec::with_capacity(64);
+                    let flush = |cp: &egui::Painter, pts: &mut Vec<Pos2>| {
+                        if pts.len() >= 2 {
+                            cp.add(egui::Shape::line(pts.clone(), Stroke::new(3.4_f32, Color32::from_black_alpha(110))));
+                            cp.add(egui::Shape::line(std::mem::take(pts), Stroke::new(2.1_f32, accent)));
+                        } else {
+                            pts.clear();
+                        }
+                    };
+                    for s in 0..=vis_steps {
+                        let u = s as f32 / vis_steps as f32;
+                        let x = canvas_rect.left() + u * canvas_rect.width();
+                        let t = ((x - canvas_rect.left() + sx) / ppb) * res;
+                        if let Some(v) = Track::eval_curve_opt(curve, t) {
+                            let y = val_to_y(v);
+                            if (v - def_val).abs() > 0.5 {
+                                cp.line_segment([Pos2::new(x, base_y), Pos2::new(x, y)], Stroke::new(2.8_f32, area_fill));
+                            }
+                            seg.push(Pos2::new(x, y));
+                        } else if !seg.is_empty() {
+                            flush(&cp, &mut seg);
+                        }
+                    }
+                    flush(&cp, &mut seg);
+                }
+            }
         }
 
-        // 同步播放游标（连续浮点拍位置，与钢琴窗严格一致零抖动）
-        let ph_beats = (playhead_ms.max(0.0) * bpm) / 60000.0;
+        // 同步播放游标（支持分段 tempo_map）
+        let ph_beats = project.ms_to_tick(playhead_ms.max(0.0)).max(0) as f32 / res;
         let ph_x = canvas_rect.left() + ph_beats * ppb - sx;
         if ph_x >= canvas_rect.left() && ph_x <= canvas_rect.right() {
             cp.line_segment(
@@ -697,6 +757,28 @@ impl ParamLaneState {
                     project.active_track_mut().erase_pitch_range(prev_tick.min(cur_tick) - 10, prev_tick.max(cur_tick) + 10);
                 } else {
                     project.active_track_mut().draw_pitch_dev_stroke(prev_tick, prev_val, cur_tick, cur_val);
+                }
+                out.edited = true;
+            } else if self.active.curve_ref(project.active_track()).is_some() {
+                if !self.snapshot_pushed {
+                    out.push_undo = true;
+                    self.snapshot_pushed = true;
+                }
+                let (lo, hi, _) = self.active.range_and_default();
+                let k = self.active;
+                if secondary_down {
+                    let lo_t = prev_tick.min(cur_tick) - 10;
+                    let hi_t = prev_tick.max(cur_tick) + 10;
+                    if let Some(c) = k.curve_mut(project.active_track_mut()) {
+                        Track::erase_curve_range(c, lo_t, hi_t);
+                    }
+                    for n in &mut project.active_track_mut().notes {
+                        if !is_sil_note(n) && n.pos_tick + n.dur_tick >= lo_t && n.pos_tick <= hi_t {
+                            k.reset(n);
+                        }
+                    }
+                } else if let Some(c) = k.curve_mut(project.active_track_mut()) {
+                    Track::draw_curve_stroke(c, prev_tick, prev_val, cur_tick, cur_val, lo, hi);
                 }
                 out.edited = true;
             } else {
@@ -771,6 +853,12 @@ impl ParamLaneState {
                     out.push_undo = true;
                     if self.active == ParamKind::Pitch {
                         project.active_track_mut().draw_pitch_dev_stroke(a_tick, a_val, b_tick, b_val);
+                        out.edited = true;
+                    } else if self.active.curve_ref(project.active_track()).is_some() {
+                        let (lo, hi, _) = self.active.range_and_default();
+                        if let Some(c) = self.active.curve_mut(project.active_track_mut()) {
+                            Track::draw_curve_stroke(c, a_tick, a_val, b_tick, b_val, lo, hi);
+                        }
                         out.edited = true;
                     } else if apply_ramp_to_notes(project.active_track_mut(), self.active, a_tick, a_val, b_tick, b_val) {
                         out.edited = true;
