@@ -4061,6 +4061,50 @@ impl StudioApp {
         if let Some(idx) = picked_utau {
             self.select_utau_vb_for_active_track(idx);
         }
+        self.show_utau_color_combo(ui, "voices_utau_color");
+    }
+
+    fn show_utau_color_combo(&mut self, ui: &mut egui::Ui, id_salt: &str) {
+        let l = self.lang;
+        let Some(vb) = self.get_loaded_vb_for_track(self.project.active_track) else {
+            return;
+        };
+        if vb.color_options.len() <= 1 {
+            return;
+        }
+        ui.add_space(6.0);
+        let cur_spec = self.project.active_track().color_override.clone();
+        let (cur_p, cur_s) = split_color_spec(&cur_spec);
+        let cur_label = vb
+            .color_options
+            .iter()
+            .find(|c| c.prefix == cur_p && c.suffix == cur_s)
+            .map(|c| c.label.clone())
+            .unwrap_or_else(|| vb.color_options[0].label.clone());
+        let mut next_spec: Option<String> = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr(l, "Color", "子音色", "音源色")).size(10.5).color(theme_text_secondary()));
+            egui::ComboBox::from_id_salt(id_salt)
+                .selected_text(RichText::new(cur_label).size(10.5))
+                .width(170.0)
+                .show_ui(ui, |ui| {
+                    for c in &vb.color_options {
+                        let spec = if c.prefix.is_empty() && c.suffix.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}\t{}", c.prefix, c.suffix)
+                        };
+                        let sel = c.prefix == cur_p && c.suffix == cur_s;
+                        if ui.selectable_label(sel, &c.label).clicked() && !sel {
+                            next_spec = Some(spec);
+                        }
+                    }
+                });
+        });
+        if let Some(spec) = next_spec {
+            self.push_undo();
+            self.project.active_track_mut().color_override = spec;
+        }
     }
 
     fn show_sys_tab(&mut self, ui: &mut egui::Ui) {
@@ -4135,6 +4179,7 @@ impl StudioApp {
                 self.rescan_voicebanks();
             }
         });
+        self.show_utau_color_combo(ui, "sys_utau_color");
         let vocoder_label = self.vocoder_path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "No vocoder selected".into());
         ui.label(RichText::new(format!("Vocoder: {vocoder_label}")).size(10.0).color(theme_text_secondary()));
         if ui.small_button("Choose vocoder ONNX...").clicked() {
