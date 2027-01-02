@@ -571,6 +571,46 @@ fn magnet_icon_btn(ui: &mut egui::Ui, active: bool) -> egui::Response {
     resp
 }
 
+/// Crisp vector icon for arrangement clip split (two clip halves + vertical cut blade).
+fn arr_split_icon_btn(ui: &mut egui::Ui, active: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(34.0, 28.0), Sense::click());
+    let hovered = resp.hovered();
+    let p = ui.painter();
+    let (bg, border, fg) = if active {
+        (
+            Color32::from_rgba_unmultiplied(ACCENT_AMBER.r(), ACCENT_AMBER.g(), ACCENT_AMBER.b(), 44),
+            ACCENT_AMBER,
+            Color32::from_rgb(245, 204, 136),
+        )
+    } else if hovered {
+        (theme_bg_ctrl_hover(), theme_border_strong(), theme_text_primary())
+    } else {
+        (Color32::TRANSPARENT, theme_border(), theme_text_secondary())
+    };
+    p.rect_filled(rect, CornerRadius::same(3), bg);
+    p.rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0_f32, border), StrokeKind::Inside);
+
+    let c = rect.center();
+    let left_clip = Rect::from_min_max(Pos2::new(c.x - 9.5, c.y - 3.5), Pos2::new(c.x - 2.2, c.y + 6.0));
+    let right_clip = Rect::from_min_max(Pos2::new(c.x + 2.2, c.y - 3.5), Pos2::new(c.x + 9.5, c.y + 6.0));
+    let fill_a = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), if active { 72 } else { 42 });
+    p.rect_filled(left_clip, CornerRadius::same(1), fill_a);
+    p.rect_stroke(left_clip, CornerRadius::same(1), Stroke::new(1.2_f32, fg), StrokeKind::Inside);
+    p.rect_filled(right_clip, CornerRadius::same(1), fill_a);
+    p.rect_stroke(right_clip, CornerRadius::same(1), Stroke::new(1.2_f32, fg), StrokeKind::Inside);
+
+    // Cut blade + top notch
+    let cut_col = if active { ACCENT_AMBER } else { fg };
+    p.line_segment([Pos2::new(c.x, c.y - 8.5), Pos2::new(c.x, c.y + 8.5)], Stroke::new(1.6_f32, cut_col));
+    let tri = vec![
+        Pos2::new(c.x - 2.8, c.y - 8.8),
+        Pos2::new(c.x + 2.8, c.y - 8.8),
+        Pos2::new(c.x, c.y - 5.2),
+    ];
+    p.add(egui::Shape::convex_polygon(tri, cut_col, Stroke::NONE));
+    resp
+}
+
 fn flat_choice_btn(ui: &mut egui::Ui, label: &str, active: bool, accent: Color32) -> bool {
     let txt = RichText::new(label)
         .size(11.0)
@@ -4647,7 +4687,7 @@ impl eframe::App for StudioApp {
 
                             ui.separator();
                             let split_active = self.arrangement.tool == ArrTool::Split;
-                            if ui.selectable_label(split_active, RichText::new("✂").size(14.0))
+                            if arr_split_icon_btn(ui, split_active)
                                 .on_hover_text(tr(l, "Split arrangement clips", "切割编曲音轨", "アレンジクリップを分割"))
                                 .clicked()
                             {
