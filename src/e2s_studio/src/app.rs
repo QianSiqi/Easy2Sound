@@ -4337,6 +4337,12 @@ impl eframe::App for StudioApp {
                 if let Some(midi) = pr_out.preview_midi {
                     self.audio.preview_pitch(midi, self.master_volume);
                 }
+                if let Some(midi) = pr_out.hold_pitch {
+                    self.audio.hold_pitch(midi, self.master_volume);
+                }
+                if pr_out.release_pitch {
+                    self.audio.release_pitch();
+                }
                 if let Some(ms) = pr_out.scrub_ms {
                     self.playhead_ms = ms;
                 }
