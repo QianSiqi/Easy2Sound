@@ -34,6 +34,7 @@ pub struct SubbankColor {
 pub struct VoicebankSummary {
     pub name: String,
     pub root_dir: PathBuf,
+    pub avatar_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -87,13 +88,14 @@ fn has_oto_recursive(dir: &Path, depth: usize) -> bool {
     false
 }
 
-fn read_character_txt(dir: &Path) -> (Option<String>, Option<String>) {
+fn read_character_txt_fields(dir: &Path) -> (Option<String>, Option<String>, Option<PathBuf>) {
     let p = dir.join("character.txt");
     let Ok(text) = read_text_auto(&p) else {
-        return (None, None);
+        return (None, None, None);
     };
     let mut name = None;
     let mut author = None;
+    let mut image_path = None;
     for line in text.lines() {
         let l = line.trim();
         if let Some((k, v)) = l.split_once('=') {
@@ -106,10 +108,66 @@ fn read_character_txt(dir: &Path) -> (Option<String>, Option<String>) {
                 name = Some(val.to_string());
             } else if key == "author" {
                 author = Some(val.to_string());
+            } else if key == "image" {
+                let normalized = val.replace('\\', "/");
+                let candidate = dir.join(normalized);
+                if candidate.is_file() {
+                    image_path = Some(candidate);
+                }
             }
         }
     }
+    (name, author, image_path)
+}
+
+fn read_character_txt(dir: &Path) -> (Option<String>, Option<String>) {
+    let (name, author, _) = read_character_txt_fields(dir);
     (name, author)
+}
+
+/// Resolve voicebank avatar ("大头") path without decoding the image.
+/// Priority: character.txt `image=` -> character.yaml `image:` -> common icon files -> `portrait:`.
+fn find_avatar_path(
+    dir: &Path,
+    char_txt_image: Option<PathBuf>,
+    yaml_portrait: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if char_txt_image.is_some() {
+        return char_txt_image;
+    }
+    if let Ok(text) = read_text_auto(&dir.join("character.yaml")) {
+        if let Ok(docs) = YamlLoader::load_from_str(&text) {
+            if let Some(root) = docs.first().and_then(|d| d.as_hash()) {
+                if let Some(rel) = root
+                    .get(&Yaml::String("image".into()))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let candidate = dir.join(rel.replace('\\', "/"));
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+    for name in [
+        "icon.png",
+        "icon.bmp",
+        "icon.jpg",
+        "icon.webp",
+        "avatar.png",
+        "avatar.bmp",
+        "avatar.jpg",
+        "cover.png",
+    ] {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    yaml_portrait
 }
 
 fn read_character_yaml(dir: &Path) -> (Option<String>, Vec<SubbankColor>, Option<PathBuf>, Option<f32>) {
@@ -211,8 +269,9 @@ pub fn scan_voicebanks(search_dirs: &[PathBuf]) -> Vec<VoicebankSummary> {
             if !seen.insert(key) {
                 continue;
             }
-            let (name_txt, _) = read_character_txt(&p);
-            let (name_yaml, _, _, _) = read_character_yaml(&p);
+            let (name_txt, _, image_txt) = read_character_txt_fields(&p);
+            let (name_yaml, _, portrait_yaml, _) = read_character_yaml(&p);
+            let avatar_path = find_avatar_path(&p, image_txt, portrait_yaml);
             let fallback = p
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -220,6 +279,7 @@ pub fn scan_voicebanks(search_dirs: &[PathBuf]) -> Vec<VoicebankSummary> {
             out.push(VoicebankSummary {
                 name: name_txt.or(name_yaml).unwrap_or(fallback),
                 root_dir: p,
+                avatar_path,
             });
         }
     }

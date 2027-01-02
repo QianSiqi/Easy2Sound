@@ -45,6 +45,7 @@ enum InspectorTab {
     Dsp,
     Note,
     Sys,
+    Voices,
 }
 
 enum EngineLoadMsg {
@@ -118,7 +119,7 @@ pub struct StudioApp {
     arrangement: ArrangementState,
     piano: PianoRollState,
     param_lane: ParamLaneState,
-    open_cards: [bool; 3],
+    open_cards: [bool; 4],
     card_order: Vec<InspectorTab>,
     show_arrangement: bool,
     show_param_lane: bool,
@@ -137,6 +138,11 @@ pub struct StudioApp {
     portrait_loaded_path: Option<PathBuf>,
     portrait_loading_path: Option<PathBuf>,
     portrait_rx: Option<Receiver<(PathBuf, Option<(Vec<u8>, [usize; 2])>)>>,
+    avatar_textures: HashMap<PathBuf, egui::TextureHandle>,
+    avatar_loading: HashSet<PathBuf>,
+    avatar_failed: HashSet<PathBuf>,
+    avatar_tx: Sender<(PathBuf, Option<(Vec<u8>, [usize; 2])>)>,
+    avatar_rx: Receiver<(PathBuf, Option<(Vec<u8>, [usize; 2])>)>,
 
     loaded_audio: HashMap<PathBuf, Arc<DecodedAudio>>,
     loading_audio: HashSet<PathBuf>,
@@ -354,6 +360,16 @@ fn rail_tab_icon_btn(ui: &mut egui::Ui, tab: InspectorTab, active: bool) -> egui
                 p.line_segment([Pos2::new(body.left() - 3.2, c.y + d), Pos2::new(body.left(), c.y + d)], st);
                 p.line_segment([Pos2::new(body.right(), c.y + d), Pos2::new(body.right() + 3.2, c.y + d)], st);
             }
+        }
+        InspectorTab::Voices => {
+            // Clean avatar/bust icon for voicebank library
+            p.circle_stroke(Pos2::new(c.x, c.y - 3.4), 4.0, st);
+            let mut arc_pts = Vec::with_capacity(9);
+            for i in 0..=8 {
+                let ang = std::f32::consts::PI * (i as f32 / 8.0);
+                arc_pts.push(Pos2::new(c.x - ang.cos() * 7.2, c.y + 8.0 - ang.sin() * 5.2));
+            }
+            p.add(egui::Shape::line(arc_pts, st));
         }
     }
     resp
@@ -875,6 +891,7 @@ impl StudioApp {
 
         let custom_portrait_path = prefs.custom_portrait_path.as_deref().map(PathBuf::from);
         let (audio_decode_tx, audio_decode_rx) = mpsc::channel();
+        let (avatar_tx, avatar_rx) = mpsc::channel();
         Self {
             project,
             saved_project: None,
@@ -898,7 +915,7 @@ impl StudioApp {
             arrangement: ArrangementState::default(),
             piano,
             param_lane: ParamLaneState::default(),
-            open_cards: [false; 3],
+            open_cards: [false; 4],
             card_order: Vec::new(),
             show_arrangement: true,
             show_param_lane: true,
@@ -915,6 +932,11 @@ impl StudioApp {
             portrait_loaded_path: None,
             portrait_loading_path: None,
             portrait_rx: None,
+            avatar_textures: HashMap::new(),
+            avatar_loading: HashSet::new(),
+            avatar_failed: HashSet::new(),
+            avatar_tx,
+            avatar_rx,
             loaded_audio: HashMap::new(),
             loading_audio: HashSet::new(),
             audio_decode_tx,
@@ -1708,6 +1730,28 @@ impl StudioApp {
         self.portrait_rx = Some(rx);
     }
 
+    fn queue_avatar_decode(&mut self, path: &Path, ctx: &egui::Context) {
+        if self.avatar_textures.contains_key(path)
+            || self.avatar_loading.contains(path)
+            || self.avatar_failed.contains(path)
+            || !path.is_file()
+        {
+            return;
+        }
+        let pb = path.to_path_buf();
+        self.avatar_loading.insert(pb.clone());
+        let tx = self.avatar_tx.clone();
+        let ctx_bg = ctx.clone();
+        std::thread::Builder::new()
+            .name("e2s-avatar-loader".into())
+            .spawn(move || {
+                let res = decode_avatar_rgba(&pb, 128);
+                let _ = tx.send((pb, res));
+                ctx_bg.request_repaint();
+            })
+            .ok();
+    }
+
     fn queue_audio_decode(&mut self, path: PathBuf, ctx: &egui::Context) {
         if self.loaded_audio.contains_key(&path) || self.loading_audio.contains(&path) {
             return;
@@ -2118,6 +2162,25 @@ impl StudioApp {
                     self.portrait_rx = None;
                     self.portrait_loading_path = None;
                 }
+            }
+        }
+        for _ in 0..8 {
+            match self.avatar_rx.try_recv() {
+                Ok((path, img_opt)) => {
+                    self.avatar_loading.remove(&path);
+                    if let Some((rgba, size)) = img_opt {
+                        let ci = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                        let tex = ctx.load_texture(
+                            format!("avatar_{}", path.display()),
+                            ci,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        self.avatar_textures.insert(path, tex);
+                    } else {
+                        self.avatar_failed.insert(path);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => break,
             }
         }
         if let Some(rx) = &self.engine_rx {
@@ -2557,7 +2620,8 @@ impl StudioApp {
                         });
                         ui.menu_button(tr(l, "Cards", "侧边卡片", "カード"), |ui| {
                             for (idx, tab, lbl) in [
-                                (0usize, InspectorTab::Dsp, tr(l, "DSP", "调音", "DSP")),
+                                (3usize, InspectorTab::Voices, tr(l, "Voices", "声库", "音源")),
+                                (0, InspectorTab::Dsp, tr(l, "DSP", "调音", "DSP")),
                                 (1, InspectorTab::Note, tr(l, "Note", "音符", "ノート")),
                                 (2, InspectorTab::Sys, tr(l, "Sys", "系统", "設定")),
                             ] {
@@ -2968,6 +3032,7 @@ impl StudioApp {
             InspectorTab::Dsp => 0,
             InspectorTab::Note => 1,
             InspectorTab::Sys => 2,
+            InspectorTab::Voices => 3,
         };
         let next = !self.open_cards[idx];
         self.open_cards[idx] = next;
@@ -2996,7 +3061,8 @@ impl StudioApp {
                 ui.vertical_centered(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(0.0, 8.0);
                     for (idx, tab, tip) in [
-                        (0usize, InspectorTab::Dsp, tr(l, "DSP / Tone", "音色调音台", "トーン / DSP")),
+                        (3usize, InspectorTab::Voices, tr(l, "Voicebanks", "声库列表", "音源一覧")),
+                        (0, InspectorTab::Dsp, tr(l, "DSP / Tone", "音色调音台", "トーン / DSP")),
                         (1, InspectorTab::Note, tr(l, "Note Inspector", "音符参数", "ノート設定")),
                         (2, InspectorTab::Sys, tr(l, "Engine & Logs", "引擎与日志", "エンジン / ログ")),
                     ] {
@@ -3008,28 +3074,35 @@ impl StudioApp {
                 });
             });
 
-        // Prune/sync animations for all 3 independent cards
+        // Prune/sync animations for all 4 independent cards
         let anims = [
             ctx.animate_value_with_time(egui::Id::new("card_anim_dsp"), if self.open_cards[0] { 1.0 } else { 0.0 }, 0.14),
             ctx.animate_value_with_time(egui::Id::new("card_anim_note"), if self.open_cards[1] { 1.0 } else { 0.0 }, 0.14),
             ctx.animate_value_with_time(egui::Id::new("card_anim_sys"), if self.open_cards[2] { 1.0 } else { 0.0 }, 0.14),
+            ctx.animate_value_with_time(egui::Id::new("card_anim_voices"), if self.open_cards[3] { 1.0 } else { 0.0 }, 0.14),
         ];
 
         self.piano.blocked_rects.clear();
 
         // Build ordered visible list (include cards still animating out)
-        let mut visible: Vec<(InspectorTab, f32)> = Vec::with_capacity(3);
+        let mut visible: Vec<(InspectorTab, f32)> = Vec::with_capacity(4);
         for &tab in &self.card_order {
             let idx = match tab {
                 InspectorTab::Dsp => 0,
                 InspectorTab::Note => 1,
                 InspectorTab::Sys => 2,
+                InspectorTab::Voices => 3,
             };
             if anims[idx] > 0.01 {
                 visible.push((tab, anims[idx]));
             }
         }
-        for (idx, tab) in [(0usize, InspectorTab::Dsp), (1, InspectorTab::Note), (2, InspectorTab::Sys)] {
+        for (idx, tab) in [
+            (3usize, InspectorTab::Voices),
+            (0, InspectorTab::Dsp),
+            (1, InspectorTab::Note),
+            (2, InspectorTab::Sys),
+        ] {
             if anims[idx] > 0.01 && !visible.iter().any(|(t, _)| *t == tab) {
                 visible.push((tab, anims[idx]));
             }
@@ -3049,6 +3122,7 @@ impl StudioApp {
         let prefs: Vec<f32> = visible
             .iter()
             .map(|(tab, _)| match tab {
+                InspectorTab::Voices => 340.0,
                 InspectorTab::Dsp => 270.0,
                 InspectorTab::Note => 430.0,
                 InspectorTab::Sys => 290.0,
@@ -3067,6 +3141,7 @@ impl StudioApp {
 
         for ((tab, anim), card_h) in visible.into_iter().zip(heights.into_iter()) {
             let (id_str, title) = match tab {
+                InspectorTab::Voices => ("float_card_voices", tr(l, "Voices", "声库", "音源")),
                 InspectorTab::Dsp => ("float_card_dsp", tr(l, "DSP", "调音", "DSP")),
                 InspectorTab::Note => ("float_card_note", tr(l, "Note", "音符", "ノート")),
                 InspectorTab::Sys => ("float_card_sys", tr(l, "Sys", "系统", "設定")),
@@ -3150,6 +3225,7 @@ impl StudioApp {
                                 .show(&mut body_ui, |ui| {
                                     ui.set_max_width(inner_w);
                                     match tab {
+                                        InspectorTab::Voices => self.show_voices_tab(ui),
                                         InspectorTab::Dsp => self.show_dsp_tab(ui),
                                         InspectorTab::Note => self.show_note_tab(ui),
                                         InspectorTab::Sys => self.show_sys_tab(ui),
@@ -3691,6 +3767,136 @@ impl StudioApp {
                     }
                 });
             });
+    }
+
+    fn show_voices_tab(&mut self, ui: &mut egui::Ui) {
+        let l = self.lang;
+        let ctx = ui.ctx().clone();
+        let active_track_name = self.project.active_track().name.clone();
+        let active_singer = self.project.active_track().singer_name.clone();
+        let active_is_ai = self.acoustic_models.iter().any(|(n, _)| n == &active_singer);
+
+        ui.label(
+            RichText::new(format!("{}: {active_track_name}", tr(l, "Track", "当前音轨", "トラック")))
+                .size(10.0)
+                .color(theme_text_muted()),
+        );
+
+        let mut queue_paths: Vec<PathBuf> = Vec::new();
+        let mut picked_ai: Option<(String, PathBuf)> = None;
+        let mut picked_utau: Option<usize> = None;
+
+        // ── AI Acoustic Models ──
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr(l, "AI MODELS", "AI 声库", "AI モデル")).strong().size(10.0).color(theme_accent()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button(tr(l, "Folder...", "选择目录...", "フォルダ...")).clicked() {
+                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Model".into());
+                        self.acoustic_model_dir = Some(p.clone());
+                        if !self.acoustic_models.iter().any(|(_, existing)| existing == &p) {
+                            self.acoustic_models.push((name, p));
+                        }
+                        self.save_ui_prefs();
+                    }
+                }
+            });
+        });
+        ui.painter().line_segment(
+            [
+                Pos2::new(ui.cursor().left(), ui.cursor().top()),
+                Pos2::new(ui.cursor().left() + ui.available_width(), ui.cursor().top()),
+            ],
+            Stroke::new(1.0_f32, theme_border()),
+        );
+        ui.add_space(4.0);
+
+        if self.acoustic_models.is_empty() {
+            ui.label(
+                RichText::new(tr(l, "No AI models detected.", "未检测到 AI 声库模型。", "AI モデルが見つかりません。"))
+                    .size(10.0)
+                    .color(theme_text_muted()),
+            );
+        } else {
+            for (name, path) in &self.acoustic_models {
+                let avatar_path = find_model_avatar(path);
+                if let Some(ap) = &avatar_path {
+                    if !self.avatar_textures.contains_key(ap)
+                        && !self.avatar_loading.contains(ap)
+                        && !self.avatar_failed.contains(ap)
+                    {
+                        queue_paths.push(ap.clone());
+                    }
+                }
+                let tex = avatar_path.as_ref().and_then(|ap| self.avatar_textures.get(ap));
+                let selected = active_singer == *name;
+                if voice_avatar_row(ui, name, "AI", theme_accent(), tex, selected).clicked() {
+                    picked_ai = Some((name.clone(), path.clone()));
+                }
+            }
+        }
+
+        ui.add_space(8.0);
+
+        // ── UTAU Voicebanks ──
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr(l, "UTAU VOICEBANKS", "UTAU 声库", "UTAU 音源")).strong().size(10.0).color(ACCENT_AMBER));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("↻").on_hover_text(tr(l, "Rescan voicebanks", "重新扫描声库", "音源を再スキャン")).clicked() {
+                    self.rescan_voicebanks();
+                }
+                if ui.small_button(tr(l, "+ Dir", "+ 目录", "+ 追加")).clicked() {
+                    self.pick_voicebank_dir();
+                }
+            });
+        });
+        ui.painter().line_segment(
+            [
+                Pos2::new(ui.cursor().left(), ui.cursor().top()),
+                Pos2::new(ui.cursor().left() + ui.available_width(), ui.cursor().top()),
+            ],
+            Stroke::new(1.0_f32, theme_border()),
+        );
+        ui.add_space(4.0);
+
+        if self.voicebanks.is_empty() {
+            ui.label(
+                RichText::new(tr(l, "No UTAU voicebanks found.", "未检测到 UTAU 声库。", "UTAU 音源が見つかりません。"))
+                    .size(10.0)
+                    .color(theme_text_muted()),
+            );
+        } else {
+            for (idx, vb) in self.voicebanks.iter().enumerate() {
+                if let Some(ap) = &vb.avatar_path {
+                    if !self.avatar_textures.contains_key(ap)
+                        && !self.avatar_loading.contains(ap)
+                        && !self.avatar_failed.contains(ap)
+                    {
+                        queue_paths.push(ap.clone());
+                    }
+                }
+                let tex = vb.avatar_path.as_ref().and_then(|ap| self.avatar_textures.get(ap));
+                let selected = !active_is_ai && active_singer == vb.name;
+                let rgb = track_accent_color(idx);
+                let fallback_col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                if voice_avatar_row(ui, &vb.name, "UTAU", fallback_col, tex, selected)
+                    .on_hover_text(vb.root_dir.display().to_string())
+                    .clicked()
+                {
+                    picked_utau = Some(idx);
+                }
+            }
+        }
+
+        for p in queue_paths {
+            self.queue_avatar_decode(&p, &ctx);
+        }
+        if let Some((name, path)) = picked_ai {
+            self.select_ai_model_for_active_track(name, path);
+        }
+        if let Some(idx) = picked_utau {
+            self.select_utau_vb_for_active_track(idx);
+        }
     }
 
     fn show_sys_tab(&mut self, ui: &mut egui::Ui) {
@@ -4534,6 +4740,125 @@ fn decode_portrait_rgba(path: &std::path::Path, max_dim: u32) -> Option<(Vec<u8>
     let w = rgba.width() as usize;
     let h = rgba.height() as usize;
     Some((rgba.into_raw(), [w, h]))
+}
+
+/// Center-crop to a square and resize for crisp rounded voicebank avatar thumbnails.
+fn decode_avatar_rgba(path: &std::path::Path, size: u32) -> Option<(Vec<u8>, [usize; 2])> {
+    let img = image::open(path).ok()?;
+    let w = img.width();
+    let h = img.height();
+    let side = w.min(h);
+    let x = (w - side) / 2;
+    let y = (h - side) / 2;
+    let cropped = img.crop_imm(x, y, side, side);
+    let resized = if side > size {
+        cropped.resize_exact(size, size, image::imageops::FilterType::Triangle)
+    } else {
+        cropped
+    };
+    let rgba = resized.to_rgba8();
+    let rw = rgba.width() as usize;
+    let rh = rgba.height() as usize;
+    Some((rgba.into_raw(), [rw, rh]))
+}
+
+fn find_model_avatar(dir: &Path) -> Option<PathBuf> {
+    let candidates = [dir, dir.parent().unwrap_or(dir)];
+    for root in candidates {
+        for name in ["avatar.png", "avatar.jpg", "icon.png", "icon.bmp", "cover.png", "portrait.png", "portrait.jpg"] {
+            let p = root.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn voice_avatar_row(
+    ui: &mut egui::Ui,
+    name: &str,
+    badge: &str,
+    accent: Color32,
+    tex: Option<&egui::TextureHandle>,
+    selected: bool,
+) -> egui::Response {
+    let w = ui.available_width().max(120.0);
+    let row_h = 48.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
+    let hovered = resp.hovered();
+    let p = ui.painter();
+
+    let bg = if selected {
+        theme_accent_active_bg()
+    } else if hovered {
+        theme_bg_ctrl_hover()
+    } else {
+        theme_bg_ctrl()
+    };
+    let border = if selected {
+        theme_accent()
+    } else if hovered {
+        theme_border_strong()
+    } else {
+        theme_border()
+    };
+    p.rect_filled(rect, CornerRadius::same(4), bg);
+    p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0_f32, border), StrokeKind::Inside);
+
+    // 40×40 square voicebank avatar ("大头")
+    let av_rect = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.top() + 4.0), Vec2::splat(40.0));
+    if let Some(t) = tex {
+        p.image(
+            t.id(),
+            av_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        p.rect_stroke(av_rect, CornerRadius::same(4), Stroke::new(0.8_f32, theme_border_strong()), StrokeKind::Inside);
+    } else {
+        p.rect_filled(
+            av_rect,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 65),
+        );
+        p.rect_stroke(av_rect, CornerRadius::same(4), Stroke::new(0.8_f32, accent), StrokeKind::Inside);
+        let initial: String = name.chars().take(1).collect();
+        p.text(
+            av_rect.center(),
+            Align2::CENTER_CENTER,
+            if initial.is_empty() { "?" } else { &initial },
+            FontId::proportional(16.0),
+            theme_text_primary(),
+        );
+    }
+
+    let text_left = av_rect.right() + 8.0;
+    let text_right = rect.right() - 8.0;
+    let max_chars = ((text_right - text_left) / 10.5).floor().max(6.0) as usize;
+    let disp_name: String = if name.chars().count() > max_chars {
+        format!("{}…", name.chars().take(max_chars.saturating_sub(1)).collect::<String>())
+    } else {
+        name.to_string()
+    };
+    p.text(
+        Pos2::new(text_left, rect.center().y - 7.0),
+        Align2::LEFT_CENTER,
+        disp_name,
+        FontId::proportional(11.5),
+        if selected { theme_text_primary() } else { theme_text_secondary() },
+    );
+    p.text(
+        Pos2::new(text_left, rect.center().y + 9.0),
+        Align2::LEFT_CENTER,
+        badge,
+        FontId::monospace(9.0),
+        if badge == "AI" { theme_accent() } else { ACCENT_AMBER },
+    );
+    if selected {
+        p.circle_filled(Pos2::new(rect.right() - 10.0, rect.center().y), 3.5, theme_accent());
+    }
+    resp
 }
 
 fn update_waveform_peaks_range(
