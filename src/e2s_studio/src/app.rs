@@ -3742,31 +3742,250 @@ impl StudioApp {
         if !self.show_exit_prompt {
             return;
         }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.show_exit_prompt = false;
+            return;
+        }
         let l = self.lang;
-        egui::Window::new(tr(l, "Unsaved changes", "工程尚未保存", "未保存の変更"))
+        let screen = ctx.screen_rect();
+        // Modal scrim dims the editor and intercepts stray clicks behind the dialog.
+        egui::Area::new(egui::Id::new("exit_prompt_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(10, 12, 16, 155));
+            });
+
+        let proj_label = if let Some(p) = &self.project_path {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.project.name.clone())
+        } else {
+            format!(
+                "{} · {}",
+                self.project.name,
+                tr(l, "Untitled", "未命名文件", "未保存ファイル")
+            )
+        };
+
+        let mut action: Option<&'static str> = None;
+        let card_w = 392.0_f32.min((screen.width() - 32.0).max(280.0));
+        egui::Window::new("exit_prompt_modal")
+            .order(egui::Order::Foreground)
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(card_w, 0.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme_bg_panel())
+                    .stroke(Stroke::new(1.0_f32, theme_border_strong()))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::ZERO)
+                    .shadow(egui::Shadow {
+                        offset: [0, 10],
+                        blur: 28,
+                        spread: 0,
+                        color: Color32::from_black_alpha(140),
+                    }),
+            )
             .show(ctx, |ui| {
-                ui.label(tr(l, "Save changes before closing?", "退出前要保存当前工程吗？", "終了前に変更を保存しますか？"));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button(tr(l, "Save", "保存", "保存")).clicked() {
-                        if self.save_project() {
-                            self.show_exit_prompt = false;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    }
-                    if ui.button(tr(l, "Don't Save", "不保存", "保存しない")).clicked() {
-                        self.show_exit_prompt = false;
-                        self.allow_close_without_save = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    if ui.button(tr(l, "Cancel", "取消", "キャンセル")).clicked() {
-                        self.show_exit_prompt = false;
-                    }
-                });
+                ui.set_width(card_w);
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                // Theme accent top bar
+                let (bar_r, _) = ui.allocate_exact_size(Vec2::new(card_w, 3.0), Sense::hover());
+                ui.painter().rect_filled(
+                    bar_r,
+                    CornerRadius {
+                        nw: 8,
+                        ne: 8,
+                        sw: 0,
+                        se: 0,
+                    },
+                    theme_accent(),
+                );
+
+                // Body
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(22, 20))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            let (icon_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                            let ip = ui.painter();
+                            ip.rect_filled(
+                                icon_r,
+                                CornerRadius::same(8),
+                                Color32::from_rgba_unmultiplied(
+                                    ACCENT_AMBER.r(),
+                                    ACCENT_AMBER.g(),
+                                    ACCENT_AMBER.b(),
+                                    38,
+                                ),
+                            );
+                            ip.rect_stroke(
+                                icon_r,
+                                CornerRadius::same(8),
+                                Stroke::new(1.0_f32, ACCENT_AMBER),
+                                StrokeKind::Inside,
+                            );
+                            let c = icon_r.center();
+                            ip.line_segment(
+                                [Pos2::new(c.x, c.y - 7.5), Pos2::new(c.x, c.y + 1.5)],
+                                Stroke::new(2.2_f32, ACCENT_AMBER),
+                            );
+                            ip.circle_filled(Pos2::new(c.x, c.y + 6.5), 1.6, ACCENT_AMBER);
+
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.label(
+                                    RichText::new(tr(
+                                        l,
+                                        "Unsaved Changes",
+                                        "工程尚未保存",
+                                        "未保存の変更",
+                                    ))
+                                    .strong()
+                                    .size(16.0)
+                                    .color(theme_text_primary()),
+                                );
+                                ui.label(
+                                    RichText::new(tr(
+                                        l,
+                                        "Save your changes before closing? Unsaved edits will be lost.",
+                                        "退出前是否保存当前工程？未保存的修改将会丢失。",
+                                        "終了前に変更を保存しますか？保存しない変更は失われます。",
+                                    ))
+                                    .size(12.0)
+                                    .color(theme_text_secondary()),
+                                );
+                            });
+                        });
+
+                        ui.add_space(14.0);
+                        egui::Frame::new()
+                            .fill(theme_bg_subbar())
+                            .stroke(Stroke::new(1.0_f32, theme_border()))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("E2S")
+                                            .monospace()
+                                            .strong()
+                                            .size(10.0)
+                                            .color(theme_accent()),
+                                    );
+                                    ui.label(
+                                        RichText::new(proj_label)
+                                            .size(11.5)
+                                            .color(theme_text_primary()),
+                                    );
+                                });
+                            });
+                    });
+
+                // Divider
+                let (div_r, _) = ui.allocate_exact_size(Vec2::new(card_w, 1.0), Sense::hover());
+                ui.painter().rect_filled(div_r, 0.0, theme_border());
+
+                // Footer action bar
+                egui::Frame::new()
+                    .fill(theme_bg_subbar())
+                    .corner_radius(CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 8,
+                        se: 8,
+                    })
+                    .inner_margin(Margin::symmetric(18, 12))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let cancel_btn = egui::Button::new(
+                                RichText::new(tr(l, "Cancel", "取消", "キャンセル"))
+                                    .size(12.0)
+                                    .color(theme_text_secondary()),
+                            )
+                            .fill(theme_bg_ctrl())
+                            .stroke(Stroke::new(1.0_f32, theme_border_strong()))
+                            .corner_radius(CornerRadius::same(5))
+                            .min_size(Vec2::new(76.0, 32.0));
+                            if ui.add(cancel_btn).clicked() {
+                                action = Some("cancel");
+                            }
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let save_btn = egui::Button::new(
+                                    RichText::new(tr(l, "Save & Exit", "保存并退出", "保存して終了"))
+                                        .strong()
+                                        .size(12.0)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(theme_accent())
+                                .stroke(Stroke::new(1.0_f32, theme_accent()))
+                                .corner_radius(CornerRadius::same(5))
+                                .min_size(Vec2::new(108.0, 32.0));
+                                if ui.add(save_btn).clicked() {
+                                    action = Some("save");
+                                }
+
+                                let discard_btn = egui::Button::new(
+                                    RichText::new(tr(l, "Don't Save", "不保存", "保存しない"))
+                                        .size(12.0)
+                                        .color(ACCENT_RED),
+                                )
+                                .fill(Color32::from_rgba_unmultiplied(
+                                    ACCENT_RED.r(),
+                                    ACCENT_RED.g(),
+                                    ACCENT_RED.b(),
+                                    26,
+                                ))
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_unmultiplied(
+                                        ACCENT_RED.r(),
+                                        ACCENT_RED.g(),
+                                        ACCENT_RED.b(),
+                                        120,
+                                    ),
+                                ))
+                                .corner_radius(CornerRadius::same(5))
+                                .min_size(Vec2::new(86.0, 32.0));
+                                if ui.add(discard_btn).clicked() {
+                                    action = Some("discard");
+                                }
+                            });
+                        });
+                    });
             });
+
+        match action {
+            Some("save") => {
+                if self.save_project() {
+                    self.show_exit_prompt = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            Some("discard") => {
+                self.show_exit_prompt = false;
+                self.allow_close_without_save = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some("cancel") => {
+                self.show_exit_prompt = false;
+            }
+            _ => {}
+        }
     }
 
     fn show_voices_tab(&mut self, ui: &mut egui::Ui) {
