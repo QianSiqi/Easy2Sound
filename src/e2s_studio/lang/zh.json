@@ -136,6 +136,7 @@
   "Default flags merged with every note in this track": "本音轨默认 Flags（会与单音符 Flags 合并）",
   "Color": "子音色",
   "Download vocoder model...": "下载声码器模型…",
+  "Global phonemer": "全局 Phonemer",
   "ENGINE": "引擎",
   "ACOUSTIC MODEL (AI)": "AI 声库模型",
   "UTAU VOICEBANK": "UTAU 声库",

@@ -172,6 +172,7 @@ impl Note {
 pub struct Track {
     pub name: String,
     pub singer_name: String,
+    pub phonemer_path: String,
     pub color_override: String,
     pub volume_db: f32,
     pub pan: f32,
@@ -193,6 +194,7 @@ impl Default for Track {
         Self {
             name: "音轨 1".into(),
             singer_name: String::new(),
+            phonemer_path: String::new(),
             color_override: String::new(),
             volume_db: 0.0,
             pan: 0.0,
@@ -636,6 +638,7 @@ impl Project {
             tracks: vec![Track {
                 name: "主唱轨道".into(),
                 singer_name: String::new(),
+                phonemer_path: String::new(),
                 color_override: String::new(),
                 volume_db: 0.0,
                 pan: 0.0,
@@ -677,6 +680,7 @@ impl Project {
         self.tracks.push(Track {
             name: format!("音轨 {}", idx + 1),
             singer_name,
+            phonemer_path: String::new(),
             color_override: String::new(),
             volume_db: 0.0,
             pan: 0.0,
@@ -772,6 +776,11 @@ impl Project {
                 let mut track = Track::default();
                 track.name = if source_track.name.is_empty() { format!("音轨 {}", tracks.len() + 1) } else { source_track.name };
                 track.singer_name = if source_track.singer.is_empty() { source.singer.clone() } else { source_track.singer };
+                if !source_track.phonemer.trim().is_empty() {
+                    let configured = PathBuf::from(&source_track.phonemer);
+                    let configured = if configured.is_absolute() { configured } else { path.parent().unwrap_or(Path::new(".")).join(configured) };
+                    track.phonemer_path = configured.to_string_lossy().into_owned();
+                }
                 track.volume_db = if source_track.volume > 0.0 { 20.0 * source_track.volume.log10() } else { -90.0 };
                 track.pan = source_track.pan;
                 track.mute = source_track.mute;
@@ -926,6 +935,7 @@ impl Project {
             let mut saved_track = easy2sound::e2s::E2sTrack {
                 name: track.name.clone(),
                 singer: track.singer_name.clone(),
+                phonemer: track.phonemer_path.clone(),
                 volume: 10.0f32.powf(track.volume_db / 20.0),
                 pan: track.pan,
                 mute: track.mute,

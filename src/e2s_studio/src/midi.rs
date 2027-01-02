@@ -252,6 +252,7 @@ pub fn import_midi(path: &Path) -> Result<Project, String> {
         tracks.push(Track {
             name: track_name.unwrap_or_else(|| format!("MIDI {}", t_idx + 1)),
             singer_name: String::new(),
+            phonemer_path: String::new(),
             color_override: String::new(),
             volume_db: 0.0,
             pan: 0.0,

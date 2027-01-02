@@ -337,6 +337,29 @@ fn check_special_symbol(lyric: &str) -> Option<&'static str> {
     }
 }
 
+fn is_hanzi(ch: char) -> bool {
+    matches!(ch as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF |
+        0x20000..=0x2EBEF | 0x2F800..=0x2FA1F)
+}
+
+fn fallback_pinyin_to_xsampa(pinyin: &str) -> Vec<String> {
+    let syllable = pinyin.to_lowercase().replace('ü', "v");
+    let initials = ["zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x", "r", "z", "c", "s", "y", "w"];
+    let initial = initials.iter().find(|initial| syllable.starts_with(**initial)).copied();
+    let final_part = initial.map(|initial| &syllable[initial.len()..]).unwrap_or(&syllable);
+    let mut atoms = Vec::new();
+    if let Some(initial) = initial {
+        let mapped = map_zh_tifa_to_xsampa(initial);
+        if mapped.is_empty() { return vec!["SP".into()]; }
+        push_xsampa_atoms(&mut atoms, mapped);
+    }
+    let mapped_final = map_zh_tifa_to_xsampa(final_part);
+    if mapped_final.is_empty() { return vec!["SP".into()]; }
+    push_xsampa_atoms(&mut atoms, mapped_final);
+    if atoms.is_empty() { vec!["SP".into()] } else { atoms }
+}
+
 // ============================================================================
 // 四语种转换实现
 // ============================================================================
@@ -363,7 +386,7 @@ pub fn convert_zh(lyric: &str) -> String {
                 }
             }
         } else if !key_clean.is_empty() {
-            atoms.push(key_clean);
+            atoms.extend(fallback_pinyin_to_xsampa(&key_clean));
         }
         buf.clear();
     };
@@ -380,12 +403,13 @@ pub fn convert_zh(lyric: &str) -> String {
                     }
                 }
             } else {
-                atoms.push(py);
+                atoms.extend(fallback_pinyin_to_xsampa(&py));
             }
         } else if ch.is_ascii_alphabetic() {
             ascii_buf.push(ch);
         } else {
             flush_ascii(&mut ascii_buf, &mut atoms);
+            if is_hanzi(ch) { atoms.push("SP".into()); }
         }
     }
     flush_ascii(&mut ascii_buf, &mut atoms);
@@ -445,6 +469,7 @@ pub fn convert_yue(lyric: &str) -> String {
             ascii_buf.push(ch);
         } else {
             flush_jyutping(&mut ascii_buf, &mut atoms);
+            if is_hanzi(ch) { atoms.push("SP".into()); }
         }
     }
     flush_jyutping(&mut ascii_buf, &mut atoms);

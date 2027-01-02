@@ -136,6 +136,7 @@
   "Default flags merged with every note in this track": "トラック全体の既定 Flags",
   "Color": "音源色",
   "Download vocoder model...": "ボコーダーモデルをダウンロード…",
+  "Global phonemer": "全体設定の Phonemer",
   "ENGINE": "エンジン",
   "ACOUSTIC MODEL (AI)": "AI 音響モデル",
   "UTAU VOICEBANK": "UTAU 音源",

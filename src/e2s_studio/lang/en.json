@@ -136,6 +136,7 @@
   "Default flags merged with every note in this track": "Default flags merged with every note in this track",
   "Color": "Color",
   "Download vocoder model...": "Download vocoder model...",
+  "Global phonemer": "Global phonemer",
   "ENGINE": "ENGINE",
   "ACOUSTIC MODEL (AI)": "ACOUSTIC MODEL (AI)",
   "UTAU VOICEBANK": "UTAU VOICEBANK",

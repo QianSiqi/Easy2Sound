@@ -73,6 +73,7 @@ pub struct E2sProject {
 pub struct E2sTrack {
     pub name: String,
     pub singer: String,
+    pub phonemer: String,
     pub file: Option<std::path::PathBuf>,
     pub volume: f32,
     pub pan: f32,
@@ -88,6 +89,7 @@ impl Default for E2sTrack {
         Self {
             name: String::new(),
             singer: String::new(),
+            phonemer: String::new(),
             file: None,
             volume: 1.0,
             pan: 0.0,
@@ -503,6 +505,7 @@ pub fn parse_e2s_file<P: AsRef<Path>>(path: P) -> std::io::Result<E2sProject> {
         let mut track = E2sTrack::default();
         track.name = meta.get("name").cloned().unwrap_or_default();
         track.singer = meta.get("singer").cloned().unwrap_or_else(|| project.singer.clone());
+        track.phonemer = meta.get("phonemer").cloned().unwrap_or_default();
         track.volume = meta.get("volume").and_then(|v| v.parse().ok()).unwrap_or(1.0);
         track.pan = meta.get("pan").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0).clamp(-1.0, 1.0);
         track.offset_ms = meta.get("offset_ms").and_then(|v| v.parse().ok()).unwrap_or(0.0);
@@ -594,6 +597,7 @@ pub fn write_e2s_file<P: AsRef<Path>>(path: P, project: &E2sProject) -> std::io:
             }
             writeln!(file, "type=voice")?;
             writeln!(file, "singer={}", if track.singer.is_empty() { &project.singer } else { &track.singer })?;
+            if !track.phonemer.trim().is_empty() { writeln!(file, "phonemer={}", track.phonemer)?; }
             for (note_idx, note) in track.notes.iter().enumerate() {
                 write_note(&mut file, note_idx, note)?;
             }

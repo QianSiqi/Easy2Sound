@@ -199,6 +199,7 @@ pub struct StudioApp {
     archive_name_encoding: TextEncoding,
     archive_content_encoding: TextEncoding,
     phonemer_path: Option<PathBuf>,
+    phonemers: Vec<PathBuf>,
     neural_rx: Option<Receiver<Result<(Vec<f32>, usize, PathBuf, u16), String>>>,
     neural_rendering: bool,
     neural_track_rx: Option<Receiver<NeuralTrackEvent>>,
@@ -910,6 +911,50 @@ fn parse_e2s_with_phonemer(
     result
 }
 
+fn parse_e2s_with_track_phonemers(
+    input: &std::path::Path,
+    global_phonemer: Option<&std::path::Path>,
+) -> Result<easy2sound::e2s::E2sProject, String> {
+    let mut project = easy2sound::e2s::parse_e2s_file(input)
+        .map_err(|e| format!("读取 .e2s 失败: {e}"))?;
+    if project.tracks.is_empty() {
+        return parse_e2s_with_phonemer(input, global_phonemer);
+    }
+    for track_idx in 0..project.tracks.len() {
+        if project.tracks[track_idx].file.is_some() || project.tracks[track_idx].notes.is_empty() {
+            continue;
+        }
+        let track_phonemer = project.tracks[track_idx].phonemer.trim();
+        let selected = if track_phonemer.is_empty() {
+            global_phonemer.map(Path::to_path_buf)
+        } else {
+            let path = PathBuf::from(track_phonemer);
+            Some(if path.is_absolute() { path } else { input.parent().unwrap_or(Path::new(".")).join(path) })
+        };
+        let Some(selected) = selected else { continue; };
+        if !selected.is_file() {
+            return Err(format!("轨道“{}”的 phonemer 不存在: {}", project.tracks[track_idx].name, selected.display()));
+        }
+        let isolated_path = executable_cache_file("track_phonemer_input")?;
+        let isolated = easy2sound::e2s::E2sProject {
+            resampler: project.resampler.clone(),
+            wavtool: project.wavtool.clone(),
+            singer: project.tracks[track_idx].singer.clone(),
+            phonemer: String::new(),
+            tempo: project.tempo,
+            notes: Vec::new(),
+            tracks: vec![project.tracks[track_idx].clone()],
+        };
+        easy2sound::e2s::write_e2s_file(&isolated_path, &isolated)
+            .map_err(|e| format!("写入 phonemer 临时工程失败: {e}"))?;
+        let resolved = parse_e2s_with_phonemer(&isolated_path, Some(&selected))?;
+        if let Some(resolved_track) = resolved.tracks.into_iter().find(|track| track.file.is_none()) {
+            project.tracks[track_idx].notes = resolved_track.notes;
+        }
+    }
+    Ok(project)
+}
+
 fn collect_resolved_phonemes(
     source: &Project,
     resolved: &easy2sound::e2s::E2sProject,
@@ -1036,6 +1081,7 @@ impl StudioApp {
         let default_phonemer = prefs.phonemer_path.as_deref().map(PathBuf::from)
             .filter(|path| path.is_file())
             .or_else(default_phonemer_path);
+        let phonemers = discover_phonemers();
 
         let mut project = Project::empty();
         project.active_track_mut().name = format!("{} 1", tr(prefs.lang, "Track"));
@@ -1148,6 +1194,7 @@ impl StudioApp {
             archive_name_encoding: TextEncoding::Utf8,
             archive_content_encoding: TextEncoding::Utf8,
             phonemer_path: default_phonemer,
+            phonemers,
             neural_rx: None,
             neural_rendering: false,
             neural_track_rx: None,
@@ -1492,7 +1539,7 @@ impl StudioApp {
             let result = (|| -> Result<(Vec<f32>, usize, f32), String> {
                 let temp = executable_cache_file("ai_project_render")?;
                 project.save_e2s(&temp).map_err(|e| format!("写入临时 E2S 工程失败: {e}"))?;
-                let score = parse_e2s_with_phonemer(&temp, phonemer_path.as_deref())?;
+                let score = parse_e2s_with_track_phonemers(&temp, phonemer_path.as_deref())?;
                 let phoneme_updates = collect_resolved_phonemes(&project, &score);
                 if !phoneme_updates.is_empty() {
                     let _ = tx.send(NeuralTrackEvent::PhonemesResolved { job_id, updates: phoneme_updates });
@@ -1857,7 +1904,7 @@ impl StudioApp {
                     let mut rendered = Vec::with_capacity(tracks.len());
                     let mut max_len = 0usize;
                     for track in tracks {
-                        let score = parse_e2s_with_phonemer(&track.file, phonemer_path.as_deref())?;
+                        let score = parse_e2s_with_track_phonemers(&track.file, phonemer_path.as_deref())?;
                         let samples = renderer.render_notes(&score.notes, score.tempo)?;
                         max_len = max_len.max(samples.len());
                         rendered.push((samples, track.volume, 0.0f32));
@@ -1866,7 +1913,7 @@ impl StudioApp {
                     for (samples, volume, pan) in rendered { let l = volume * (1.0 - pan).sqrt() * 0.7071; let r = volume * (1.0 + pan).sqrt() * 0.7071; for (dst, src) in mixed.iter_mut().zip(samples) { dst[0] += src * l; dst[1] += src * r; } }
                     (mixed.into_iter().flatten().collect(), 2)
                 } else {
-                    let project = parse_e2s_with_phonemer(&input, phonemer_path.as_deref())?;
+                    let project = parse_e2s_with_track_phonemers(&input, phonemer_path.as_deref())?;
                     if project.tracks.is_empty() {
                         (renderer.render_notes(&project.notes, project.tempo)?, 1)
                     } else {
@@ -5308,6 +5355,7 @@ impl eframe::App for StudioApp {
                                 &mut self.project,
                                 &self.acoustic_models,
                                 &self.voicebanks,
+                                &self.phonemers,
                                 &self.loaded_audio,
                                 self.playhead_ms,
                                 &self.chunk_states,

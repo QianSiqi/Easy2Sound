@@ -86,13 +86,14 @@ fn find_dll_path(bases: &[PathBuf]) -> String {
 }
 
 fn find_rel_file(bases: &[PathBuf], rel: &str) -> PathBuf {
+    let normalized = rel.replace('\\', "/");
     for b in bases {
-        let p = b.join(rel);
+        let p = b.join(&normalized);
         if p.exists() {
             return p;
         }
     }
-    PathBuf::from(rel)
+    PathBuf::from(normalized)
 }
 
 fn find_config_dir(bases: &[PathBuf]) -> PathBuf {
@@ -166,6 +167,10 @@ fn load_hnsep_params(model_path: &Path) -> (usize, usize, usize) {
 
 impl Engine {
     pub fn init(search_root: Option<&Path>) -> Result<Arc<Engine>, String> {
+        Self::init_with_vocoder(search_root, None)
+    }
+
+    pub fn init_with_vocoder(search_root: Option<&Path>, selected_vocoder: Option<&Path>) -> Result<Arc<Engine>, String> {
         log::info("e2s_engine initializing");
         let bases = search_bases(search_root);
         let config_dir = find_config_dir(&bases);
@@ -176,8 +181,9 @@ impl Engine {
         unsafe { std::env::set_var("ORT_DYLIB_PATH", &dll); }
         log::info(&format!("onnxruntime DLL: {dll}"));
 
-        let default_rel = r"pc_nsf_hifigan_44.1k_hop512_128bin_2025.02\model.onnx";
-        let mut vocoder_path = find_rel_file(&bases, &cfg.vocoder_path);
+        let default_rel = "pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.onnx";
+        let mut vocoder_path = selected_vocoder.filter(|p| p.is_file()).map(Path::to_path_buf)
+            .unwrap_or_else(|| find_rel_file(&bases, &cfg.vocoder_path));
         if !vocoder_path.exists() {
             let fallback = find_rel_file(&bases, default_rel);
             if fallback.exists() {

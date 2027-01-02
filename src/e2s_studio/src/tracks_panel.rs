@@ -1,7 +1,7 @@
 // 顶部横向编曲音轨区（参照 Synthesizer V Studio / OpenUtau 经典布局）：
 // 左侧紧凑 2 行轨头（264px × 56px）+ 右侧对齐水平时间轴（声部 Clips + 缩略音符预览 + 播放游标）
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui::{
@@ -76,6 +76,7 @@ pub struct ArrangementOutput {
     pub push_undo: bool,
     pub select_acoustic_model: Option<PathBuf>,
     pub select_utau_vb: Option<usize>,
+    pub changed_track_phonemer: bool,
     pub request_import_audio: bool,
     pub scrub_ms: Option<f32>,
     pub user_scrolled_h: bool,
@@ -242,6 +243,26 @@ fn format_pan(pan: f32) -> String {
     }
 }
 
+fn phonemer_menu_name(path: &Path) -> String {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    match stem.to_ascii_lowercase().as_str() {
+        "zh-xsampa-ysq" => "中文 · X-SAMPA".into(),
+        "yue-xsampa-ysq" => "粤语 · X-SAMPA".into(),
+        "ch-ddy-ysq" => "中文 · 拼音".into(),
+        _ => stem.into_owned(),
+    }
+}
+
+fn phonemer_short_name(path: &Path) -> String {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    match stem.to_ascii_lowercase().as_str() {
+        "zh-xsampa-ysq" => "ZH XS".into(),
+        "yue-xsampa-ysq" => "YUE XS".into(),
+        "ch-ddy-ysq" => "ZH PY".into(),
+        _ => stem.into_owned(),
+    }
+}
+
 fn ms_pill_btn(
     ui: &mut egui::Ui,
     text: &str,
@@ -277,6 +298,7 @@ impl ArrangementState {
         project: &mut Project,
         acoustic_models: &[(String, PathBuf)],
         voicebanks: &[VoicebankSummary],
+        phonemers: &[PathBuf],
         loaded_audio: &HashMap<PathBuf, Arc<DecodedAudio>>,
         playhead_ms: f32,
         chunk_states: &[u8],
@@ -290,6 +312,7 @@ impl ArrangementState {
             push_undo: false,
             select_acoustic_model: None,
             select_utau_vb: None,
+            changed_track_phonemer: false,
             request_import_audio: false,
             scrub_ms: None,
             user_scrolled_h: false,
@@ -932,7 +955,9 @@ impl ArrangementState {
                                 trk.color_idx = (trk.color_idx + 1) % TRACK_PALETTE.len();
                             }
 
-                            let name_w = (ui.available_width() - if track_count > 1 { 88.0 } else { 70.0 }).max(58.0);
+                            let phonemer_w = 96.0;
+                            let controls_w = if track_count > 1 { 88.0 } else { 70.0 };
+                            let name_w = (ui.available_width() - controls_w - phonemer_w - 8.0).max(48.0);
                             let te = egui::TextEdit::singleline(&mut trk.name)
                                 .frame(false)
                                 .desired_width(name_w)
@@ -942,6 +967,38 @@ impl ArrangementState {
                                 project.active_track = i;
                                 out.changed_active_track = true;
                             }
+
+                            let phonemer_label = if trk.phonemer_path.is_empty() {
+                                "P: Global".to_string()
+                            } else {
+                                let path = std::path::Path::new(&trk.phonemer_path);
+                                format!("P: {}", phonemer_short_name(path))
+                            };
+                            egui::ComboBox::from_id_salt(("arr_phonemer", i))
+                                .selected_text(RichText::new(phonemer_label).size(9.0))
+                                .width(phonemer_w)
+                                .show_ui(ui, |ui| {
+                                    if ui.selectable_label(trk.phonemer_path.is_empty(), tr(lang, "Global phonemer")).clicked() {
+                                        if !trk.phonemer_path.is_empty() {
+                                            trk.phonemer_path.clear();
+                                            for note in &mut trk.notes { note.phoneme.clear(); }
+                                            out.changed_track_phonemer = true;
+                                            out.push_undo = true;
+                                        }
+                                    }
+                                    for path in phonemers {
+                                        let value = path.to_string_lossy().into_owned();
+                                        let label = phonemer_menu_name(path);
+                                        if ui.selectable_label(trk.phonemer_path == value, label).clicked() {
+                                            if trk.phonemer_path != value {
+                                                trk.phonemer_path = value;
+                                                for note in &mut trk.notes { note.phoneme.clear(); }
+                                                out.changed_track_phonemer = true;
+                                                out.push_undo = true;
+                                            }
+                                        }
+                                    }
+                                });
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if track_count > 1 {

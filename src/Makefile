@@ -55,7 +55,7 @@ DIR_RESAMPLER    = resampler_cilent
 all: easy2sound studio phonemers resampler
 
 release-dirs:
-	mkdir -p $(OUTDIR)/Phonemers $(OUTDIR)/Resamplers $(OUTDIR)/Singers
+	mkdir -p $(OUTDIR)/Phonemers $(OUTDIR)/Resamplers $(OUTDIR)/Singers $(OUTDIR)/lang
 
 easy2sound: release-dirs
 	cd $(DIR_E2S) && $(CARGO) build --release
@@ -73,6 +73,7 @@ studio: release-dirs
 	cd e2s_studio && $(CARGO) build --release
 	$(COPY) e2s_studio/$(TARGET)/e2s_studio$(EXE_EXT) $(OUTDIR)/
 	$(COPY) $(START_SCRIPT) $(OUTDIR)/
+	$(COPY) e2s_studio/lang/*.json $(OUTDIR)/lang/
 ifneq ($(PLATFORM),windows)
 	chmod +x $(OUTDIR)/$(START_SCRIPT)
 endif
