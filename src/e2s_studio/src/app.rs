@@ -3560,6 +3560,7 @@ impl StudioApp {
             let mut hb_v = (ref_note.breath_hb - 100.0).clamp(0.0, 100.0);
             let mut ht_v = ref_note.tension_ht;
             let mut g_v = ref_note.gender_g;
+            let mut nflags_v = ref_note.flags.clone();
             let mut snap_v = ref_note.snap_first;
             section_hdr(ui, tr(l, "EXPR", "表情", "表情"));
             let s_dyn = format!("{:.0}%", dyn_v);
@@ -3572,9 +3573,21 @@ impl StudioApp {
             let c_ht = inline_slider_row(ui, "TEN", &mut ht_v, -100.0..=100.0, s_ht, 0.0);
             let s_g = format!("{:+.0}", g_v);
             let c_g = inline_slider_row(ui, "GEN", &mut g_v, -300.0..=300.0, s_g, 0.0);
+            let mut c_nflags = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Flags").size(10.5).color(theme_text_secondary()))
+                    .on_hover_text("e.g. g-5 Hb120 Ht20 B0");
+                c_nflags = ui
+                    .add(egui::TextEdit::singleline(&mut nflags_v).desired_width(ui.available_width() - 4.0).hint_text(tr(l, "Optional flags", "单音符 Flags（可选）", "ノート Flags")))
+                    .changed();
+            });
+            let eff_preview = ref_note.effective_flags(&self.project.active_track().flags);
+            if !eff_preview.is_empty() {
+                ui.label(RichText::new(format!("→ {eff_preview}")).monospace().size(9.5).color(theme_text_muted()));
+            }
             let c_snap = ui.checkbox(&mut snap_v, tr(l, "Snap first", "首点衔接", "先頭接続")).changed();
 
-            if c_dyn || c_vel || c_hb || c_ht || c_g || c_snap {
+            if c_dyn || c_vel || c_hb || c_ht || c_g || c_nflags || c_snap {
                 need_undo = true;
                 let sel = &self.piano.selected;
                 for n in &mut self.project.active_track_mut().notes {
@@ -3584,6 +3597,7 @@ impl StudioApp {
                         if c_hb { n.breath_hb = 100.0 + hb_v; }
                         if c_ht { n.tension_ht = ht_v; }
                         if c_g { n.gender_g = g_v; }
+                        if c_nflags { n.flags = nflags_v.clone(); }
                         if c_snap { n.snap_first = snap_v; }
                     }
                 }
@@ -4062,6 +4076,28 @@ impl StudioApp {
             self.select_utau_vb_for_active_track(idx);
         }
         self.show_utau_color_combo(ui, "voices_utau_color");
+        self.show_track_flags_row(ui);
+    }
+
+    fn show_track_flags_row(&mut self, ui: &mut egui::Ui) {
+        let l = self.lang;
+        let mut flags_buf = self.project.active_track().flags.clone();
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr(l, "Flags", "轨道Flags", "トラックFlags")).size(10.5).color(theme_text_secondary()))
+                .on_hover_text("e.g. g-5 Hb120 Ht20 B0");
+            if ui
+                .add(egui::TextEdit::singleline(&mut flags_buf).desired_width(ui.available_width() - 4.0).hint_text("g0 Hb100 Ht0"))
+                .on_hover_text(tr(l, "Default flags merged with every note in this track", "本音轨默认 Flags（会与单音符 Flags 合并）", "トラック全体の既定 Flags"))
+                .changed()
+            {
+                changed = true;
+            }
+        });
+        if changed {
+            self.push_undo();
+            self.project.active_track_mut().flags = flags_buf;
+        }
     }
 
     fn show_utau_color_combo(&mut self, ui: &mut egui::Ui, id_salt: &str) {
@@ -4180,6 +4216,7 @@ impl StudioApp {
             }
         });
         self.show_utau_color_combo(ui, "sys_utau_color");
+        self.show_track_flags_row(ui);
         let vocoder_label = self.vocoder_path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "No vocoder selected".into());
         ui.label(RichText::new(format!("Vocoder: {vocoder_label}")).size(10.0).color(theme_text_secondary()));
         if ui.small_button("Choose vocoder ONNX...").clicked() {
