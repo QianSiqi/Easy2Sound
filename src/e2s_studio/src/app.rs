@@ -100,6 +100,7 @@ pub struct StudioApp {
     undo_stack: Vec<Project>,
     redo_stack: Vec<Project>,
 
+    voicebank_dirs: Vec<PathBuf>,
     voicebanks: Vec<VoicebankSummary>,
     loaded_vbs: HashMap<PathBuf, Arc<Voicebank>>,
 
@@ -882,6 +883,7 @@ impl StudioApp {
             allow_close_without_save: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            voicebank_dirs,
             voicebanks,
             loaded_vbs,
             engine: None,
@@ -1013,6 +1015,37 @@ impl StudioApp {
         let singer = self.project.tracks.get(track_idx)?.singer_name.clone();
         let idx = self.match_vb_idx_for_name(&singer)?;
         self.ensure_vb_loaded(idx)
+    }
+
+    fn rescan_voicebanks(&mut self) {
+        self.voicebanks = scan_voicebanks(&self.voicebank_dirs);
+        self.status_msg = format!("Scanned {} UTAU voicebank(s)", self.voicebanks.len());
+    }
+
+    fn pick_voicebank_dir(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            if !self.voicebank_dirs.iter().any(|d| d == &dir) {
+                self.voicebank_dirs.push(dir);
+            }
+            self.rescan_voicebanks();
+        }
+    }
+
+    fn select_utau_vb_for_active_track(&mut self, vb_idx: usize) {
+        let Some((name, _)) = self.voicebanks.get(vb_idx).map(|v| (v.name.clone(), v.root_dir.clone())) else {
+            return;
+        };
+        self.project.active_track_mut().singer_name = name;
+        self.project.active_track_mut().color_override.clear();
+        self.portrait_loaded_path = None;
+        let _ = self.ensure_vb_loaded(vb_idx);
+    }
+
+    fn select_ai_model_for_active_track(&mut self, name: String, path: PathBuf) {
+        self.acoustic_model_dir = Some(path);
+        self.project.active_track_mut().singer_name = name;
+        self.project.active_track_mut().color_override.clear();
+        self.save_ui_prefs();
     }
 
     fn push_undo(&mut self) {
@@ -3676,7 +3709,7 @@ impl StudioApp {
         } else {
             ui.label(RichText::new("Initializing ONNX / DirectML...").size(11.0).color(theme_text_secondary()));
         }
-        section_hdr(ui, "ACOUSTIC MODEL");
+        section_hdr(ui, tr(l, "ACOUSTIC MODEL (AI)", "AI 声库模型", "AI 音響モデル"));
         let model_label = self.acoustic_model_dir.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "No model selected".into());
         ui.label(RichText::new(format!("Model: {model_label}")).size(10.0).color(theme_text_secondary()));
         let mut model_changed = false;
@@ -3697,6 +3730,41 @@ impl StudioApp {
         if ui.small_button("Choose model folder...").clicked() {
             if let Some(p) = rfd::FileDialog::new().pick_folder() { self.acoustic_model_dir = Some(p); self.save_ui_prefs(); }
         }
+
+        section_hdr(ui, tr(l, "UTAU VOICEBANK", "UTAU 声库", "UTAU 音源"));
+        let active_singer = self.project.active_track().singer_name.clone();
+        let active_is_ai = self.acoustic_models.iter().any(|(n, _)| n == &active_singer);
+        let utau_selected_text = if !active_is_ai && !active_singer.is_empty() {
+            active_singer.clone()
+        } else {
+            tr(l, "Select UTAU voicebank", "选择 UTAU 声库", "UTAU 音源を選択").to_string()
+        };
+        let mut picked_utau: Option<usize> = None;
+        egui::ComboBox::from_id_salt("utau_vb_choice")
+            .selected_text(utau_selected_text)
+            .show_ui(ui, |ui| {
+                if self.voicebanks.is_empty() {
+                    ui.label(tr(l, "No UTAU voicebanks found.", "未检测到 UTAU 声库。", "UTAU 音源が見つかりません。"));
+                } else {
+                    for (idx, vb) in self.voicebanks.iter().enumerate() {
+                        let sel = !active_is_ai && active_singer == vb.name;
+                        if ui.selectable_label(sel, &vb.name).clicked() {
+                            picked_utau = Some(idx);
+                        }
+                    }
+                }
+            });
+        if let Some(idx) = picked_utau {
+            self.select_utau_vb_for_active_track(idx);
+        }
+        ui.horizontal(|ui| {
+            if ui.small_button(tr(l, "Add VB Dir...", "添加声库目录...", "音源フォルダ...")).clicked() {
+                self.pick_voicebank_dir();
+            }
+            if ui.small_button(tr(l, "Rescan", "重新扫描", "再読込")).clicked() {
+                self.rescan_voicebanks();
+            }
+        });
         let vocoder_label = self.vocoder_path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "No vocoder selected".into());
         ui.label(RichText::new(format!("Vocoder: {vocoder_label}")).size(10.0).color(theme_text_secondary()));
         if ui.small_button("Choose vocoder ONNX...").clicked() {
@@ -4056,6 +4124,7 @@ impl eframe::App for StudioApp {
                                 ui,
                                 &mut self.project,
                                 &self.acoustic_models,
+                                &self.voicebanks,
                                 &self.loaded_audio,
                                 self.playhead_ms,
                                 &self.chunk_states,
@@ -4079,6 +4148,10 @@ impl eframe::App for StudioApp {
                     if let Some(model_path) = arr_out.select_acoustic_model {
                         self.acoustic_model_dir = Some(model_path);
                         self.save_ui_prefs();
+                    }
+                    if let Some(vb_idx) = arr_out.select_utau_vb {
+                        let _ = self.ensure_vb_loaded(vb_idx);
+                        self.portrait_loaded_path = None;
                     }
                     if arr_out.changed_active_track {
                         self.piano.selected.clear();

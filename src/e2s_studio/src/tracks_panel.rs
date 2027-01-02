@@ -13,6 +13,7 @@ use crate::audio_track::DecodedAudio;
 use crate::theme::*;
 use crate::i18n::{tr, Lang};
 use crate::project::{is_sil_note, ms_to_tick, tick_to_ms, track_accent_color, Project, TRACK_PALETTE};
+use crate::voicebank::VoicebankSummary;
 
 const ACCENT_AMBER: Color32 = Color32::from_rgb(206, 146, 72);
 const ACCENT_SAGE: Color32 = Color32::from_rgb(96, 154, 122);
@@ -74,6 +75,7 @@ pub struct ArrangementOutput {
     pub changed_active_track: bool,
     pub push_undo: bool,
     pub select_acoustic_model: Option<PathBuf>,
+    pub select_utau_vb: Option<usize>,
     pub request_import_audio: bool,
     pub scrub_ms: Option<f32>,
     pub user_scrolled_h: bool,
@@ -274,6 +276,7 @@ impl ArrangementState {
         ui: &mut egui::Ui,
         project: &mut Project,
         acoustic_models: &[(String, PathBuf)],
+        voicebanks: &[VoicebankSummary],
         loaded_audio: &HashMap<PathBuf, Arc<DecodedAudio>>,
         playhead_ms: f32,
         chunk_states: &[u8],
@@ -286,6 +289,7 @@ impl ArrangementState {
             changed_active_track: false,
             push_undo: false,
             select_acoustic_model: None,
+            select_utau_vb: None,
             request_import_audio: false,
             scrub_ms: None,
             user_scrolled_h: false,
@@ -365,6 +369,7 @@ impl ArrangementState {
                             .map(|t| t.singer_name.clone())
                             .filter(|s| !s.is_empty())
                             .or_else(|| acoustic_models.first().map(|(name, _)| name.clone()))
+                            .or_else(|| voicebanks.first().map(|vb| vb.name.clone()))
                             .unwrap_or_default();
                         project.add_track(default_singer);
                         out.changed_active_track = true;
@@ -957,17 +962,68 @@ impl ArrangementState {
                             });
                         });
 
-                        // 第 2 行：AI 模型 + dB + Pan
+                        // 第 2 行：声库选择（AI / UTAU 分组） + dB + Pan
                         ui.horizontal(|ui| {
+                            let is_ai_selected = acoustic_models.iter().any(|(n, _)| n == &trk.singer_name);
+                            let is_utau_selected = !is_ai_selected
+                                && !trk.singer_name.is_empty()
+                                && voicebanks.iter().any(|v| v.name == trk.singer_name);
+                            let raw_short: String = trk.singer_name.chars().take(12).collect();
+                            let combo_label = if trk.singer_name.is_empty() {
+                                tr(lang, "Select voice", "选择声库", "音源を選択").to_string()
+                            } else if is_ai_selected {
+                                format!("[AI] {raw_short}")
+                            } else if is_utau_selected {
+                                format!("[UTAU] {raw_short}")
+                            } else {
+                                raw_short
+                            };
                             egui::ComboBox::from_id_salt(("arr_vb", i))
-                                .selected_text(RichText::new(trk.singer_name.chars().take(16).collect::<String>()).size(10.0))
+                                .selected_text(RichText::new(combo_label).size(10.0))
                                 .width(150.0)
                                 .show_ui(ui, |ui| {
-                                    for (name, path) in acoustic_models {
-                                        if ui.selectable_label(trk.singer_name == *name, name).clicked() {
-                                            trk.singer_name = name.clone();
-                                            trk.color_override.clear();
-                                            out.select_acoustic_model = Some(path.clone());
+                                    ui.label(
+                                        RichText::new(tr(lang, "AI Models", "AI 声库", "AI モデル"))
+                                            .size(9.5)
+                                            .strong()
+                                            .color(theme_accent()),
+                                    );
+                                    if acoustic_models.is_empty() {
+                                        ui.label(
+                                            RichText::new(tr(lang, "  (None detected)", "  （未检测到 AI 模型）", "  （未検出）"))
+                                                .size(9.5)
+                                                .color(theme_text_muted()),
+                                        );
+                                    } else {
+                                        for (name, path) in acoustic_models {
+                                            if ui.selectable_label(trk.singer_name == *name, name).clicked() {
+                                                trk.singer_name = name.clone();
+                                                trk.color_override.clear();
+                                                out.select_acoustic_model = Some(path.clone());
+                                            }
+                                        }
+                                    }
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new(tr(lang, "UTAU Voicebanks", "UTAU 声库", "UTAU 音源"))
+                                            .size(9.5)
+                                            .strong()
+                                            .color(ACCENT_AMBER),
+                                    );
+                                    if voicebanks.is_empty() {
+                                        ui.label(
+                                            RichText::new(tr(lang, "  (None detected)", "  （未检测到 UTAU 声库）", "  （未検出）"))
+                                                .size(9.5)
+                                                .color(theme_text_muted()),
+                                        );
+                                    } else {
+                                        for (vb_idx, vb) in voicebanks.iter().enumerate() {
+                                            let selected = !is_ai_selected && trk.singer_name == vb.name;
+                                            if ui.selectable_label(selected, &vb.name).clicked() {
+                                                trk.singer_name = vb.name.clone();
+                                                trk.color_override.clear();
+                                                out.select_utau_vb = Some(vb_idx);
+                                            }
                                         }
                                     }
                                 });
