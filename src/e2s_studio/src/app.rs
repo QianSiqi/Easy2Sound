@@ -22,6 +22,7 @@ use crate::audio::AudioPlayer;
 use crate::audio_track::{decode_audio_to_stereo, is_supported_audio_ext, DecodedAudio};
 use crate::autopitch::{generate_auto_pitch, reset_track_pitch, AutoPitchStyle};
 use crate::i18n::{load_prefs, save_prefs, tr, Lang, UiPrefs};
+use crate::install::{self, TextEncoding};
 use crate::midi::import_midi;
 use crate::paramlane::ParamLaneState;
 use crate::phonemizer::resolve_track_notes;
@@ -151,6 +152,13 @@ pub struct StudioApp {
     acoustic_model_dir: Option<PathBuf>,
     acoustic_models: Vec<(String, PathBuf)>,
     vocoder_path: Option<PathBuf>,
+    vocoder_offer: bool,
+    vocoder_source: usize,
+    vocoder_download_rx: Option<Receiver<Result<PathBuf, String>>>,
+    voicebank_archive: Option<PathBuf>,
+    voicebank_install_rx: Option<Receiver<Result<PathBuf, String>>>,
+    archive_name_encoding: TextEncoding,
+    archive_content_encoding: TextEncoding,
     phonemer_path: Option<PathBuf>,
     neural_rx: Option<Receiver<Result<(Vec<f32>, usize, PathBuf, u16), String>>>,
     neural_rendering: bool,
@@ -634,7 +642,7 @@ fn format_timecode(ms: f32) -> String {
 }
 
 fn discover_acoustic_models() -> Vec<(String, PathBuf)> {
-    let mut roots = Vec::new();
+    let mut roots = vec![install::user_data_dir().join("Singers")];
     let mut add_ancestors = |start: &Path| {
         for dir in start.ancestors() {
             roots.push(dir.join("Singers"));
@@ -693,6 +701,8 @@ fn executable_dir_candidates() -> Vec<PathBuf> {
 
 fn default_vocoder_path() -> Option<PathBuf> {
     let folder = "pc_nsf_hifigan_44.1k_hop512_128bin_2025.02";
+    let user_model = install::user_data_dir().join(folder).join("model.onnx");
+    if user_model.is_file() { return Some(user_model); }
     executable_dir_candidates().into_iter()
         .map(|dir| dir.join(folder).join("model.onnx"))
         .find(|path| path.is_file())
@@ -1060,7 +1070,14 @@ impl StudioApp {
             audio_decode_rx,
             acoustic_model_dir: default_model_dir,
             acoustic_models,
-            vocoder_path: default_vocoder,
+            vocoder_path: default_vocoder.clone(),
+            vocoder_offer: default_vocoder.is_none(),
+            vocoder_source: 0,
+            vocoder_download_rx: None,
+            voicebank_archive: None,
+            voicebank_install_rx: None,
+            archive_name_encoding: TextEncoding::Utf8,
+            archive_content_encoding: TextEncoding::Utf8,
             phonemer_path: default_phonemer,
             neural_rx: None,
             neural_rendering: false,
@@ -1362,8 +1379,9 @@ impl StudioApp {
             self.status_msg = "Choose an acoustic model folder in System settings first".into();
             return;
         };
-        let Some(vocoder_path) = self.vocoder_path.clone() else {
-            self.status_msg = "Choose the HiFi-GAN vocoder ONNX file in System settings first".into();
+        let Some(vocoder_path) = self.vocoder_path.clone().filter(|path| path.is_file()) else {
+            self.vocoder_offer = true;
+            self.status_msg = "HiFi-GAN 模型缺失，请选择下载来源".into();
             return;
         };
         if self.neural_track_rendering {
@@ -2123,6 +2141,94 @@ impl StudioApp {
         self.show_arrangement = true;
         self.status_msg = phoneme_warning.map(|error| format!("已导入《{}》；音素转换失败：{error}", imported_name))
             .unwrap_or_else(|| format!("已导入《{}》为新音轨", imported_name));
+    }
+
+    fn show_install_dialogs(&mut self, ctx: &egui::Context) {
+        let voicebank_finished = self.voicebank_install_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(result) = voicebank_finished {
+            self.voicebank_install_rx = None;
+            match result {
+                Ok(path) => {
+                    if let Some(root) = path.parent() {
+                        if !self.voicebank_dirs.contains(&root.to_path_buf()) { self.voicebank_dirs.push(root.to_path_buf()); }
+                    }
+                    self.rescan_voicebanks();
+                    self.acoustic_models = discover_acoustic_models();
+                    self.status_msg = format!("声库已安装：{}", path.display());
+                }
+                Err(error) => self.status_msg = format!("声库安装失败：{error}"),
+            }
+        }
+        let finished = self.vocoder_download_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(result) = finished {
+            self.vocoder_download_rx = None;
+            match result {
+                Ok(path) => { self.vocoder_path = Some(path); self.save_ui_prefs(); self.status_msg = "HiFi-GAN 已安装".into(); }
+                Err(error) => { self.status_msg = format!("HiFi-GAN 下载失败：{error}"); self.vocoder_offer = true; }
+            }
+        }
+        if self.vocoder_offer {
+            let mut open = true;
+            let mut start = false;
+            let mut dismiss = false;
+            egui::Window::new("安装 HiFi-GAN 声码器").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+                ui.label("没有找到 HiFi-GAN ONNX 模型。AI 渲染需要下载约 60 MB 的模型文件。请选择下载来源：");
+                ui.label("模型由 OpenVPI 发布，许可：CC BY-NC-SA 4.0。");
+                for (idx, label) in ["GitHub 原站", "fastgit.cc", "gh.dpic.top"].iter().enumerate() {
+                    ui.radio_value(&mut self.vocoder_source, idx, *label);
+                }
+                if ui.button("下载并安装").clicked() { start = true; }
+                if ui.button("稍后手动选择模型").clicked() { dismiss = true; }
+            });
+            self.vocoder_offer = open && !dismiss;
+            if start {
+                self.vocoder_offer = false;
+                let mirror = ["GitHub", "fastgit.cc", "gh.dpic.top"][self.vocoder_source].to_owned();
+                let (tx, rx) = mpsc::channel();
+                self.vocoder_download_rx = Some(rx);
+                self.status_msg = format!("正在从 {mirror} 下载 HiFi-GAN…");
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let result = install::download_vocoder(&install::user_data_dir(), &mirror);
+                    let _ = tx.send(result);
+                    ctx.request_repaint();
+                });
+            }
+        }
+        if let Some(archive) = self.voicebank_archive.clone() {
+            let mut open = true;
+            let mut install_now = false;
+            egui::Window::new("安装声库压缩包").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+                ui.label(archive.file_name().unwrap_or_default().to_string_lossy());
+                ui.label("文件名编码");
+                egui::ComboBox::from_id_salt("archive_name_encoding").selected_text(self.archive_name_encoding.label()).show_ui(ui, |ui| {
+                    for encoding in TextEncoding::ALL { ui.selectable_value(&mut self.archive_name_encoding, encoding, encoding.label()); }
+                });
+                ui.label("文件内容编码（oto.ini、character.txt 等）");
+                egui::ComboBox::from_id_salt("archive_content_encoding").selected_text(self.archive_content_encoding.label()).show_ui(ui, |ui| {
+                    for encoding in TextEncoding::ALL { ui.selectable_value(&mut self.archive_content_encoding, encoding, encoding.label()); }
+                });
+                match install::inspect_voicebank(&archive, self.archive_name_encoding) {
+                    Ok(format) => { ui.label(format!("识别格式：{format}")); if ui.button("安装声库").clicked() { install_now = true; } }
+                    Err(error) => { ui.label(format!("无法识别：{error}")); }
+                }
+            });
+            if !open { self.voicebank_archive = None; }
+            if install_now {
+                self.voicebank_archive = None;
+                let names = self.archive_name_encoding;
+                let content = self.archive_content_encoding;
+                let (tx, rx) = mpsc::channel();
+                self.voicebank_install_rx = Some(rx);
+                self.status_msg = format!("正在安装声库：{}", archive.display());
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let result = install::install_voicebank(&archive, &install::user_data_dir(), names, content);
+                    let _ = tx.send(result);
+                    ctx.request_repaint();
+                });
+            }
+        }
     }
 
     fn poll_async(&mut self, ctx: &egui::Context) {
@@ -4790,7 +4896,11 @@ impl eframe::App for StudioApp {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
             if let Some(path) = file.path {
-                self.open_or_import_path(&path, ctx);
+                if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("uar")) {
+                    self.voicebank_archive = Some(path);
+                } else {
+                    self.open_or_import_path(&path, ctx);
+                }
             }
         }
         let hovering_file = ctx.input(|i| !i.raw.hovered_files.is_empty());
@@ -5268,8 +5378,8 @@ impl eframe::App for StudioApp {
             );
             let hint = tr(
                 self.lang,
-                "Drop .e2s / .mue2s / .mid / Audio (WAV·MP3·FLAC·OGG)",
-                "拖放导入 .e2s / .mue2s / .mid / 伴奏音频 (WAV·MP3·FLAC·OGG)",
+                "Drop scores, audio, or voicebank ZIP/UAR",
+                "拖放乐谱、音频或声库 ZIP/UAR 压缩包",
                 "ドロップして読込 (.e2s / .mue2s / .mid / 伴奏音声)",
             );
             let pill = Rect::from_center_size(screen.center(), Vec2::new(430.0, 44.0));
@@ -5279,6 +5389,7 @@ impl eframe::App for StudioApp {
         }
         self.push_live_mix_params();
         self.show_exit_prompt(ctx);
+        self.show_install_dialogs(ctx);
 
         // Keep a silent AI preview current after opening a project or editing it.
         // Debounce rapid drag/typing updates so one gesture only rerenders once.

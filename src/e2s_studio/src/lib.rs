@@ -2,6 +2,7 @@ pub mod audio;
 pub mod audio_track;
 pub mod autopitch;
 pub mod i18n;
+pub mod install;
 pub mod midi;
 pub mod paramlane;
 pub mod phonemizer;

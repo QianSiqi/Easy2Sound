@@ -5,6 +5,7 @@ mod audio;
 mod audio_track;
 mod autopitch;
 mod i18n;
+mod install;
 mod midi;
 mod paramlane;
 mod phonemizer;

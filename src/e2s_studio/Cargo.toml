@@ -15,6 +15,8 @@ serde_json = "1"
 yaml-rust2 = "0.10"
 hound = "3.5"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 embed-resource = "3.0.12"

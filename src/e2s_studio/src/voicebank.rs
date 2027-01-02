@@ -222,6 +222,8 @@ fn read_character_yaml(dir: &Path) -> (Option<String>, Vec<SubbankColor>, Option
 
 pub fn default_voicebank_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    let installed = crate::install::user_data_dir().join("Singers-utau");
+    if installed.is_dir() { dirs.push(installed); }
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let ou_singers = PathBuf::from(profile).join("Documents").join("OpenUtau").join("Singers");
         if ou_singers.is_dir() {
