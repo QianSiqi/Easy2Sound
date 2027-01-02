@@ -378,7 +378,7 @@ impl Project {
         let bpm = bpm.clamp(30.0, 300.0);
         if tick <= 0 {
             self.bpm = bpm;
-            self.tempo_map.clear();
+            self.tempo_map.retain(|event| event.tick > 0);
             return;
         }
         if let Some(event) = self.tempo_map.iter_mut().find(|event| event.tick == tick) {
@@ -387,6 +387,66 @@ impl Project {
             self.tempo_map.push(TempoEvent { tick, bpm });
             self.tempo_map.sort_by_key(|event| event.tick);
         }
+    }
+
+    /// Piecewise-linear tick -> milliseconds using `self.bpm` and `self.tempo_map`.
+    /// Any BPM change at tick T affects every position after T across all tracks.
+    pub fn tick_to_ms(&self, tick: i64) -> f32 {
+        let res = self.resolution.max(1) as f64;
+        let base_bpm = self.bpm.clamp(20.0, 400.0) as f64;
+        if tick <= 0 {
+            return (tick as f64 * 60_000.0 / (base_bpm * res)) as f32;
+        }
+        let mut cur_tick = 0i64;
+        let mut cur_bpm = base_bpm;
+        let mut ms = 0.0f64;
+        for ev in &self.tempo_map {
+            if ev.tick <= cur_tick {
+                if ev.tick <= 0 {
+                    cur_bpm = ev.bpm.clamp(20.0, 400.0) as f64;
+                }
+                continue;
+            }
+            if ev.tick >= tick {
+                break;
+            }
+            ms += (ev.tick - cur_tick) as f64 * 60_000.0 / (cur_bpm * res);
+            cur_tick = ev.tick;
+            cur_bpm = ev.bpm.clamp(20.0, 400.0) as f64;
+        }
+        ms += (tick - cur_tick) as f64 * 60_000.0 / (cur_bpm * res);
+        ms as f32
+    }
+
+    /// Exact inverse of `tick_to_ms` under piecewise-linear `self.tempo_map`.
+    pub fn ms_to_tick(&self, ms: f32) -> i64 {
+        let res = self.resolution.max(1) as f64;
+        let base_bpm = self.bpm.clamp(20.0, 400.0) as f64;
+        let target_ms = ms as f64;
+        if !target_ms.is_finite() || target_ms <= 0.0 {
+            return (target_ms.clamp(-1e9, 0.0) * base_bpm * res / 60_000.0).round() as i64;
+        }
+        let mut cur_tick = 0i64;
+        let mut cur_bpm = base_bpm;
+        let mut cur_ms = 0.0f64;
+        for ev in &self.tempo_map {
+            if ev.tick <= cur_tick {
+                if ev.tick <= 0 {
+                    cur_bpm = ev.bpm.clamp(20.0, 400.0) as f64;
+                }
+                continue;
+            }
+            let seg_ms = (ev.tick - cur_tick) as f64 * 60_000.0 / (cur_bpm * res);
+            if cur_ms + seg_ms >= target_ms {
+                let rem_ms = target_ms - cur_ms;
+                return cur_tick + (rem_ms * cur_bpm * res / 60_000.0).round() as i64;
+            }
+            cur_ms += seg_ms;
+            cur_tick = ev.tick;
+            cur_bpm = ev.bpm.clamp(20.0, 400.0) as f64;
+        }
+        let rem_ms = target_ms - cur_ms;
+        cur_tick + (rem_ms * cur_bpm * res / 60_000.0).round() as i64
     }
 
     pub fn remove_tempo_at_tick(&mut self, tick: i64) -> bool {
@@ -936,4 +996,28 @@ pub fn midi_to_name(midi: i32) -> String {
     let idx = midi.rem_euclid(12) as usize;
     let octave = midi.div_euclid(12) - 1;
     format!("{}{octave}", NOTE_NAMES[idx])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tempo_map_piecewise_roundtrip() {
+        let mut p = Project::empty();
+        p.bpm = 120.0;
+        p.resolution = 480;
+        // 4 beats (1920 ticks) at 120 BPM = 2000ms
+        p.set_tempo_at_tick(1920, 60.0);
+        assert!((p.tick_to_ms(1920) - 2000.0).abs() < 0.1);
+        // Next 2 beats (960 ticks) at 60 BPM = +2000ms -> 4000ms total
+        assert!((p.tick_to_ms(2880) - 4000.0).abs() < 0.1);
+        assert_eq!(p.ms_to_tick(2000.0), 1920);
+        assert_eq!(p.ms_to_tick(4000.0), 2880);
+        // Changing base BPM at tick 0 preserves later markers.
+        p.set_tempo_at_tick(0, 240.0);
+        assert_eq!(p.tempo_map.len(), 1);
+        assert!((p.tick_to_ms(1920) - 1000.0).abs() < 0.1);
+        assert!((p.tick_to_ms(2880) - 3000.0).abs() < 0.1);
+    }
 }

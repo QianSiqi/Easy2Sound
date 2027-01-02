@@ -530,7 +530,7 @@ impl PianoRollState {
                     self.cut_selected(project);
                     out.edited = true;
                 } else if ui.input(|i| i.key_pressed(Key::V)) && !self.clipboard.is_empty() {
-                    let t_tick = ms_to_tick(playhead_ms, project.bpm.max(20.0), project.resolution).max(0);
+                    let t_tick = project.ms_to_tick(playhead_ms).max(0);
                     out.push_undo = true;
                     self.paste_at_tick(project, t_tick);
                     out.edited = true;
@@ -752,8 +752,8 @@ impl PianoRollState {
                         {
                             continue;
                         }
-                        let n_start_ms = tick_to_ms(note.pos_tick, bpm, project.resolution);
-                        let n_end_ms = tick_to_ms(note.pos_tick + note.dur_tick, bpm, project.resolution);
+                        let n_start_ms = project.tick_to_ms(note.pos_tick);
+                        let n_end_ms = project.tick_to_ms(note.pos_tick + note.dur_tick);
                         if n_end_ms <= w_start_ms || n_start_ms >= w_end_ms {
                             continue;
                         }
@@ -1049,7 +1049,7 @@ impl PianoRollState {
         }
 
         // ── Studio Steel Playhead ──
-        let ph_beats = (playhead_ms.max(0.0) * bpm) / 60000.0;
+        let ph_beats = project.ms_to_tick(playhead_ms.max(0.0)).max(0) as f32 / res;
         let ph_x = canvas_rect.left() + ph_beats * ppb - sx;
         if ph_x >= canvas_rect.left() && ph_x <= canvas_rect.right() {
             cp.line_segment(
@@ -1210,7 +1210,7 @@ impl PianoRollState {
             .map(|n| n.pos_tick + n.dur_tick)
             .max()
             .unwrap_or(0);
-        let ph_tick = ms_to_tick(playhead_ms, bpm, project.resolution).max(0);
+        let ph_tick = project.ms_to_tick(playhead_ms).max(0);
         let content_beats = ((max_note_tick.max(ph_tick) as f32 / res) + 8.0).max(32.0);
         let total_w = (content_beats * ppb).max(canvas_rect.width() + self.scroll_x);
         let max_scroll_x = (total_w - canvas_rect.width()).max(1.0);
@@ -1482,7 +1482,7 @@ impl PianoRollState {
                     }
                 } else if ruler_rect.contains(pos) {
                     let tick = x_to_tick(pos.x).max(0);
-                    out.scrub_ms = Some(tick_to_ms(tick, bpm, project.resolution));
+                    out.scrub_ms = Some(project.tick_to_ms(tick));
                     if is_drag_start {
                         self.drag = Some(DragKind::Scrub);
                     }
@@ -1740,7 +1740,7 @@ impl PianoRollState {
                         }
                         DragKind::Scrub if primary_drag => {
                             let tick = x_to_tick(pos.x).max(0);
-                            out.scrub_ms = Some(tick_to_ms(tick, bpm, project.resolution));
+                            out.scrub_ms = Some(project.tick_to_ms(tick));
                         }
                         DragKind::HScroll { start_x, orig_scroll_x, thumb_travel, max_scroll_x } if primary_drag => {
                             if thumb_travel > 1.0 {

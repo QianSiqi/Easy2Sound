@@ -12,7 +12,7 @@ use eframe::egui::{
 use crate::audio_track::DecodedAudio;
 use crate::theme::*;
 use crate::i18n::{tr, Lang};
-use crate::project::{is_sil_note, ms_to_tick, tick_to_ms, track_accent_color, Project, TRACK_PALETTE};
+use crate::project::{is_sil_note, track_accent_color, Project, TRACK_PALETTE};
 use crate::voicebank::VoicebankSummary;
 
 const ACCENT_AMBER: Color32 = Color32::from_rgb(206, 146, 72);
@@ -330,11 +330,10 @@ impl ArrangementState {
         let res = project.resolution.max(1) as f32;
         let bpb = project.beats_per_bar.max(1) as f32;
         let ticks_per_bar = res * bpb;
-        let bpm = project.bpm.max(20.0);
         let ppb_bar = self.px_per_bar.max(28.0);
         let arr_sx = self.scroll_x;
         let bar_to_x = |left: f32, bar: f32| left + bar * ppb_bar - arr_sx;
-        let ph_bar = (playhead_ms.max(0.0) * bpm) / (60000.0 * bpb);
+        let ph_bar = project.ms_to_tick(playhead_ms.max(0.0)).max(0) as f32 / ticks_per_bar;
         let start_bar = (arr_sx / ppb_bar).floor().max(0.0) as i32;
         let visible_bars = (lane_w / ppb_bar).ceil() as i32 + 2;
 
@@ -421,8 +420,8 @@ impl ArrangementState {
             for (ci, &st) in chunk_states.iter().enumerate() {
                 let t0_ms = range_start_ms + ci as f32 * chunk_ms;
                 let t1_ms = t0_ms + chunk_ms;
-                let b0 = ms_to_tick(t0_ms, bpm, project.resolution) as f32 / ticks_per_bar;
-                let b1 = ms_to_tick(t1_ms, bpm, project.resolution) as f32 / ticks_per_bar;
+                let b0 = project.ms_to_tick(t0_ms) as f32 / ticks_per_bar;
+                let b1 = project.ms_to_tick(t1_ms) as f32 / ticks_per_bar;
                 let x0 = bar_to_x(right_top.left(), b0);
                 let x1 = bar_to_x(right_top.left(), b1);
                 if x1 < right_top.left() || x0 > right_top.right() {
@@ -511,7 +510,7 @@ impl ArrangementState {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                 let bar = ((pos.x - right_top.left() + arr_sx) / ppb_bar).max(0.0);
                 let tick = (bar * ticks_per_bar).round() as i64;
-                out.scrub_ms = Some(tick_to_ms(tick, bpm, project.resolution));
+                out.scrub_ms = Some(project.tick_to_ms(tick));
             }
         }
 
@@ -557,6 +556,15 @@ impl ArrangementState {
                             [Pos2::new(x, lane_rect.top()), Pos2::new(x, lane_rect.bottom())],
                             Stroke::new(0.8_f32, Color32::from_rgb(38, 40, 46)),
                         );
+                    }
+                    for ev in &project.tempo_map {
+                        let tx = bar_to_x(lane_rect.left(), ev.tick as f32 / ticks_per_bar);
+                        if tx >= lane_rect.left() && tx <= lane_rect.right() {
+                            lp.line_segment(
+                                [Pos2::new(tx, lane_rect.top()), Pos2::new(tx, lane_rect.bottom())],
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(ACCENT_AMBER.r(), ACCENT_AMBER.g(), ACCENT_AMBER.b(), 120)),
+                            );
+                        }
                     }
                     {
                         let trk = &project.tracks[i];
@@ -1095,12 +1103,21 @@ impl ArrangementState {
                             Stroke::new(0.8_f32, Color32::from_rgb(38, 40, 46)),
                         );
                     }
+                    for ev in &project.tempo_map {
+                        let tx = bar_to_x(lane_rect.left(), ev.tick as f32 / ticks_per_bar);
+                        if tx >= lane_rect.left() && tx <= lane_rect.right() {
+                            lp.line_segment(
+                                [Pos2::new(tx, lane_rect.top()), Pos2::new(tx, lane_rect.bottom())],
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(ACCENT_AMBER.r(), ACCENT_AMBER.g(), ACCENT_AMBER.b(), 120)),
+                            );
+                        }
+                    }
                     let offset_ms = project.audio_tracks[ai].offset_ms.max(0.0);
                     let muted = project.audio_tracks[ai].mute;
                     let mut drag_delta_ms = 0.0f32;
                     if let Some(aud) = decoded {
-                        let b0 = ms_to_tick(offset_ms, bpm, project.resolution) as f32 / ticks_per_bar;
-                        let b1 = ms_to_tick(offset_ms + aud.duration_ms, bpm, project.resolution) as f32 / ticks_per_bar;
+                        let b0 = project.ms_to_tick(offset_ms) as f32 / ticks_per_bar;
+                        let b1 = project.ms_to_tick(offset_ms + aud.duration_ms) as f32 / ticks_per_bar;
                         let cx0 = bar_to_x(lane_rect.left(), b0);
                         let cx1 = bar_to_x(lane_rect.left(), b1).max(cx0 + 18.0);
                         let clip_rect = Rect::from_min_max(
@@ -1166,7 +1183,8 @@ impl ArrangementState {
                                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                                 let dx = ui.input(|inp| inp.pointer.delta().x);
                                 let bars_delta = dx / ppb_bar;
-                                let ms_per_bar = 60000.0 * bpb / bpm;
+                                let local_bpm = project.bpm_at_tick(project.ms_to_tick(offset_ms));
+                                let ms_per_bar = 60000.0 * bpb / local_bpm;
                                 drag_delta_ms = bars_delta * ms_per_bar;
                             }
                         }

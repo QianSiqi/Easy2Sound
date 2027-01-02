@@ -428,8 +428,10 @@ pub fn build_track_render_plans(
         let i = active_indices[k];
         let note = &track.notes[i];
         let oto = resolved[i].oto.as_ref().unwrap();
-        note_start[k] = tick_to_ms(note.pos_tick, project.bpm, project.resolution).max(0.0);
-        note_dur[k] = tick_to_ms(note.dur_tick, project.bpm, project.resolution).max(40.0);
+        let n_start = project.tick_to_ms(note.pos_tick).max(0.0);
+        let n_end = project.tick_to_ms(note.pos_tick + note.dur_tick);
+        note_start[k] = n_start;
+        note_dur[k] = (n_end - n_start).max(40.0);
         let vel_scale = 2.0f32.powf(1.0 - note.velocity.clamp(0.0, 200.0) / 100.0);
         raw_pre[k] = oto.preutterance.max(0.0) * vel_scale;
         raw_ovr[k] = oto.overlap.max(0.0) * vel_scale;
@@ -539,7 +541,8 @@ pub fn build_track_render_plans(
         // 额外留出 50ms 尾余量，保证相位微调向后偏移 ~5ms 时不越界截断
         let total_render_ms = (stp_ms[k] + clip_dur_ms + 50.0).ceil();
 
-        let pb = build_pitchbend_cents(track, i, project.bpm, project.resolution, total_render_ms, raw_pre[k]);
+        let note_bpm = project.bpm_at_tick(note.pos_tick);
+        let pb = build_pitchbend_cents(track, i, note_bpm, project.resolution, total_render_ms, raw_pre[k]);
         let flags = note.effective_flags(&track.flags);
         let note_gain = (note.dynamics / 100.0).clamp(0.05, 2.0);
         let prev_note_gain = if k > 0 && connected_prev[k] {
@@ -547,10 +550,12 @@ pub fn build_track_render_plans(
         } else {
             note_gain
         };
+        let local_note_start_ms = tick_to_ms(note.pos_tick, note_bpm, project.resolution);
+        let local_clip_start_ms = local_note_start_ms + (clip_start[k] - note_start[k]);
         let xfade_pitch_midi = (eval_track_abs_pitch_cents_at_ms(
             track,
-            clip_start[k],
-            project.bpm,
+            local_clip_start_ms,
+            note_bpm,
             project.resolution,
             i,
         ) / 100.0)
@@ -562,7 +567,7 @@ pub fn build_track_render_plans(
             note.velocity,
             &flags,
             total_render_ms.round() as i32,
-            project.bpm,
+            note_bpm,
             &pb,
         );
 

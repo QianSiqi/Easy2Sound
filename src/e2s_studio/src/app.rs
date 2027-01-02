@@ -1255,9 +1255,9 @@ impl StudioApp {
         if self.follow_mode == FollowMode::Off || self.follow_paused_by_user {
             return;
         }
-        let bpm = self.project.bpm.max(20.0);
         let bpb = self.project.beats_per_bar.max(1) as f32;
-        let ph_beats = (self.playhead_ms.max(0.0) * bpm) / 60000.0;
+        let ph_beats = self.project.ms_to_tick(self.playhead_ms.max(0.0)).max(0) as f32
+            / self.project.resolution.max(1) as f32;
         let ph_piano_px = ph_beats * self.piano.px_per_beat;
         self.piano.scroll_x = compute_follow_scroll_x(
             self.follow_mode,
