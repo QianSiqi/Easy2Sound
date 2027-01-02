@@ -40,9 +40,18 @@ fn install_panic_logger() {
 
 fn main() -> eframe::Result<()> {
     install_panic_logger();
+    let icon_image = image::load_from_memory(include_bytes!("../assets/easy2sound_studio.png"))
+        .expect("failed to load Studio window icon")
+        .into_rgba8();
+    let (icon_width, icon_height) = icon_image.dimensions();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Easy2Sound Studio")
+            .with_icon(egui::IconData {
+                rgba: icon_image.into_raw(),
+                width: icon_width,
+                height: icon_height,
+            })
             .with_inner_size([1520.0, 920.0])
             .with_min_inner_size([1080.0, 680.0]),
         ..Default::default()

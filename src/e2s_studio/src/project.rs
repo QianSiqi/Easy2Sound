@@ -101,7 +101,10 @@ pub struct Note {
 
 pub fn is_sil_note(note: &Note) -> bool {
     let is_sil = |text: &str| matches!(text.trim().to_ascii_lowercase().as_str(), "sil" | "<sil>");
-    is_sil(&note.lyric) || is_sil(&note.phoneme)
+    // Only an explicit silence lyric is a rest note. A failed/missing phoneme can
+    // resolve to "sil" while the lyric still represents a playable note; hiding
+    // that note here makes the editor disagree with the score and playback.
+    is_sil(&note.lyric)
 }
 
 impl Note {

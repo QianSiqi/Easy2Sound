@@ -27,6 +27,10 @@ BIN_ARPABET      = english_dict_lookup$(EXE_EXT)
 BIN_CH_DDY       = ch-ddy-ysq$(EXE_EXT)
 BIN_IPA          = ipa-ysq$(EXE_EXT)
 BIN_JP_DDY       = jp-ddy-ysq$(EXE_EXT)
+BIN_XSAMPA_ZH    = zh-xsampa-ysq$(EXE_EXT)
+BIN_XSAMPA_YUE   = yue-xsampa-ysq$(EXE_EXT)
+BIN_XSAMPA_JA    = ja-xsampa-ysq$(EXE_EXT)
+BIN_XSAMPA_EN    = en-xsampa-ysq$(EXE_EXT)
 BIN_RESAMPLER    = resampler$(EXE_EXT)
 BIN_E2S          = e2s$(EXE_EXT)
 BIN_READ_E2S     = read_e2s$(EXE_EXT)
@@ -43,9 +47,10 @@ DIR_ARPABET      = arpabet
 DIR_CH_DDY       = ch-ddy-ysq
 DIR_IPA          = ipa-ysq-pack
 DIR_JP_DDY       = jp-ddy-ysq
+DIR_XSAMPA       = xsampa-ysq
 DIR_RESAMPLER    = resampler_cilent
 
-.PHONY: all release-dirs clean easy2sound arpabet ch-ddy ipa jp-ddy resampler studio phonemers
+.PHONY: all release-dirs clean easy2sound arpabet ch-ddy ipa jp-ddy xsampa resampler studio phonemers
 
 all: easy2sound studio phonemers resampler
 
@@ -72,12 +77,16 @@ ifneq ($(PLATFORM),windows)
 	chmod +x $(OUTDIR)/$(START_SCRIPT)
 endif
 
-phonemers: release-dirs arpabet ch-ddy ipa jp-ddy
+phonemers: release-dirs arpabet ch-ddy ipa jp-ddy xsampa
 	$(COPY) $(DIR_ARPABET)/$(TARGET)/$(BIN_ARPABET) $(OUTDIR)/Phonemers/
 	$(COPY) $(DIR_ARPABET)/cmudict_SPHINX_40.txt $(OUTDIR)/Phonemers/
 	$(COPY) $(DIR_CH_DDY)/$(TARGET)/$(BIN_CH_DDY) $(OUTDIR)/Phonemers/
 	$(COPY) $(DIR_IPA)/$(TARGET)/$(BIN_IPA) $(OUTDIR)/Phonemers/
 	$(COPY) $(DIR_JP_DDY)/$(TARGET)/$(BIN_JP_DDY) $(OUTDIR)/Phonemers/
+	$(COPY) $(DIR_XSAMPA)/$(TARGET)/$(BIN_XSAMPA_ZH) $(OUTDIR)/Phonemers/
+	$(COPY) $(DIR_XSAMPA)/$(TARGET)/$(BIN_XSAMPA_YUE) $(OUTDIR)/Phonemers/
+	$(COPY) $(DIR_XSAMPA)/$(TARGET)/$(BIN_XSAMPA_JA) $(OUTDIR)/Phonemers/
+	$(COPY) $(DIR_XSAMPA)/$(TARGET)/$(BIN_XSAMPA_EN) $(OUTDIR)/Phonemers/
 
 arpabet:
 	cd $(DIR_ARPABET) && $(CARGO) build --release
@@ -91,6 +100,9 @@ ipa:
 jp-ddy:
 	cd $(DIR_JP_DDY) && $(CARGO) build --release
 
+xsampa:
+	cd $(DIR_XSAMPA) && $(CARGO) build --release
+
 resampler: release-dirs
 	cd $(DIR_RESAMPLER) && $(CARGO) build --release
 	$(COPY) $(DIR_RESAMPLER)/$(TARGET)/$(BIN_RESAMPLER) $(OUTDIR)/Resamplers/
@@ -101,6 +113,7 @@ clean:
 	cd $(DIR_CH_DDY) && $(CARGO) clean
 	cd $(DIR_IPA) && $(CARGO) clean
 	cd $(DIR_JP_DDY) && $(CARGO) clean
+	cd $(DIR_XSAMPA) && $(CARGO) clean
 	cd $(DIR_RESAMPLER) && $(CARGO) clean
 	cd e2s_studio && $(CARGO) clean
 	@echo "Build caches cleaned. release voicebank/model folders were preserved."

@@ -63,7 +63,7 @@ struct NeuralPhrase {
 enum NeuralTrackEvent {
     Started { job_id: u64, sample_rate: usize, total_ms: f32, phrase_count: usize, auto_play: bool },
     RenderingPhrase { job_id: u64, index: usize, total: usize },
-    PhonemesResolved { job_id: u64, updates: Vec<(u64, String)> },
+    PhonemesResolved { job_id: u64, updates: Vec<(usize, u64, String)> },
     PhraseReady { job_id: u64, index: usize, start_ms: f32, end_ms: f32, pcm: Vec<f32> },
     ProjectReady { job_id: u64, sample_rate: usize, total_ms: f32, pcm_stereo: Vec<f32>, auto_play: bool },
     Exported { job_id: u64, result: Result<PathBuf, String> },
@@ -793,11 +793,26 @@ fn parse_e2s_with_phonemer(
                 end += 1;
             }
             if let Some(phone_idx) = (i + 1..end).find(|&idx| lines[idx].trim().starts_with("phoneme=")) {
-                if lines[phone_idx].trim() == "phoneme=" {
-                    lines[phone_idx] = format!("phoneme={lyric}");
+                let existing = lines[phone_idx].trim()
+                    .strip_prefix("phoneme=")
+                    .map(str::trim)
+                    .unwrap_or("");
+                // Imported scores often store the lyric itself as a placeholder phoneme.
+                // Leave actual manual phoneme edits intact, but let the selected phonemer
+                // regenerate empty/placeholder values from the lyric.
+                let existing_is_silence = matches!(
+                    existing.to_ascii_lowercase().as_str(),
+                    "sil" | "<sil>" | "sp" | "pau" | "ap" | "ep"
+                );
+                let lyric_is_silence = matches!(
+                    lyric.trim().to_ascii_lowercase().as_str(),
+                    "sil" | "<sil>" | "sp" | "pau" | "ap" | "ep" | "r"
+                );
+                if existing.is_empty() || existing == lyric.trim() || (existing_is_silence && !lyric_is_silence) {
+                    lines[phone_idx] = "phoneme=".into();
                 }
             } else {
-                lines.insert(i + 1, format!("phoneme={lyric}"));
+                lines.insert(i + 1, "phoneme=".into());
                 i += 1;
             }
         }
@@ -835,6 +850,68 @@ fn parse_e2s_with_phonemer(
         Err(e) => Err(e),
     };
     result
+}
+
+fn collect_resolved_phonemes(
+    source: &Project,
+    resolved: &easy2sound::e2s::E2sProject,
+) -> Vec<(usize, u64, String)> {
+    let mut updates = Vec::new();
+    let mut used_ids = HashSet::new();
+    for (track_idx, resolved_track) in resolved.tracks.iter().enumerate() {
+        if resolved_track.file.is_some() {
+            continue;
+        }
+        let Some(track) = source.tracks.get(track_idx) else { break; };
+        let mut tick = 0i64;
+        for resolved_note in &resolved_track.notes {
+            let midi = resolved_note.note_num
+                .unwrap_or_else(|| easy2sound::e2s::note_name_to_midi(&resolved_note.pitch));
+            if let Some(note) = track.notes.iter().find(|note| {
+                !used_ids.contains(&note.id)
+                    && note.pos_tick == tick
+                    && note.tone == midi
+                    && note.lyric.trim() == resolved_note.lyric.trim()
+            }) {
+                used_ids.insert(note.id);
+                updates.push((track_idx, note.id, resolved_note.phoneme.clone()));
+            }
+            let dur = (resolved_note.length.max(1) as i64 * source.resolution / 480).max(1);
+            tick = tick.saturating_add(dur);
+        }
+    }
+    updates
+}
+
+fn split_e2s_notes_into_phrases(
+    notes: &[easy2sound::e2s::Note],
+    bpm: f32,
+) -> Vec<(f32, Vec<easy2sound::e2s::Note>)> {
+    let mut phrases = Vec::new();
+    let mut timeline_ms = 0.0f32;
+    let mut phrase_start_ms = 0.0f32;
+    let mut phrase_notes = Vec::new();
+    for note in notes {
+        let phone = if note.phoneme.trim().is_empty() { &note.lyric } else { &note.phoneme };
+        let is_silence = matches!(
+            phone.trim().to_ascii_lowercase().as_str(),
+            "" | "sil" | "<sil>" | "sp" | "pau" | "ap" | "ep" | "r"
+        );
+        if is_silence {
+            if !phrase_notes.is_empty() {
+                phrases.push((phrase_start_ms, std::mem::take(&mut phrase_notes)));
+            }
+        } else {
+            if phrase_notes.is_empty() { phrase_start_ms = timeline_ms; }
+            phrase_notes.push(note.clone());
+        }
+        let note_bpm = note.tempo.unwrap_or(bpm).max(1.0);
+        timeline_ms += easy2sound::e2s::ticks_to_ms(note.length.max(1) as f32, note_bpm);
+    }
+    if !phrase_notes.is_empty() {
+        phrases.push((phrase_start_ms, phrase_notes));
+    }
+    phrases
 }
 
 /// Convert UST/MIDI into a temporary native E2S beside the running executable,
@@ -1329,12 +1406,21 @@ impl StudioApp {
                 let temp = executable_cache_file("ai_project_render")?;
                 project.save_e2s(&temp).map_err(|e| format!("写入临时 E2S 工程失败: {e}"))?;
                 let score = parse_e2s_with_phonemer(&temp, phonemer_path.as_deref())?;
+                let phoneme_updates = collect_resolved_phonemes(&project, &score);
+                if !phoneme_updates.is_empty() {
+                    let _ = tx.send(NeuralTrackEvent::PhonemesResolved { job_id, updates: phoneme_updates });
+                    ctx.request_repaint();
+                }
                 let renderer = easy2sound::renderer::Renderer::new(&model_dir, &vocoder_path, true)?;
                 let sr = renderer.neural.sample_rate;
                 let any_solo = score.tracks.iter().any(|track| track.solo);
                 let mut mix: Vec<[f32; 2]> = Vec::new();
-                let track_count = score.tracks.len();
-                for (index, track) in score.tracks.iter().enumerate() {
+                let total_phrases: usize = score.tracks.iter()
+                    .filter(|track| !track.mute && (!any_solo || track.solo) && track.file.is_none())
+                    .map(|track| split_e2s_notes_into_phrases(&track.notes, score.tempo).len())
+                    .sum();
+                let mut phrase_index = 0usize;
+                for track in &score.tracks {
                     if track.mute || (any_solo && !track.solo) { continue; }
                     let pan = track.pan.clamp(-1.0, 1.0);
                     let gain = track.volume.max(0.0);
@@ -1353,15 +1439,22 @@ impl StudioApp {
                             mix[offset + frame][1] += r;
                         }
                     } else if !track.notes.is_empty() {
-                        let _ = tx.send(NeuralTrackEvent::RenderingPhrase { job_id, index, total: track_count });
-                        ctx.request_repaint();
-                        let pcm = renderer.render_notes(&track.notes, score.tempo)?;
-                        let offset = (track.offset_ms.max(0.0) * sr as f32 / 1000.0).round() as usize;
-                        let end = offset.saturating_add(pcm.len());
-                        if mix.len() < end { mix.resize(end, [0.0, 0.0]); }
-                        for (frame, sample) in pcm.into_iter().enumerate() {
-                            mix[offset + frame][0] += sample * left_gain;
-                            mix[offset + frame][1] += sample * right_gain;
+                        for (phrase_start_ms, phrase_notes) in split_e2s_notes_into_phrases(&track.notes, score.tempo) {
+                            let _ = tx.send(NeuralTrackEvent::RenderingPhrase {
+                                job_id,
+                                index: phrase_index,
+                                total: total_phrases,
+                            });
+                            ctx.request_repaint();
+                            let pcm = renderer.render_notes(&phrase_notes, score.tempo)?;
+                            let offset = ((track.offset_ms + phrase_start_ms).max(0.0) * sr as f32 / 1000.0).round() as usize;
+                            let end = offset.saturating_add(pcm.len());
+                            if mix.len() < end { mix.resize(end, [0.0, 0.0]); }
+                            for (frame, sample) in pcm.into_iter().enumerate() {
+                                mix[offset + frame][0] += sample * left_gain;
+                                mix[offset + frame][1] += sample * right_gain;
+                            }
+                            phrase_index += 1;
                         }
                     }
                 }
@@ -1845,6 +1938,28 @@ impl StudioApp {
         }
     }
 
+    fn resolve_project_phonemes(&self, project: &mut Project) -> Result<(), String> {
+        let Some(phonemer) = self.phonemer_path.clone().or_else(default_phonemer_path) else {
+            return Ok(());
+        };
+        if project.tracks.is_empty() {
+            return Ok(());
+        }
+        let cache_path = executable_cache_file("phonemer_import")?;
+        project.save_e2s(&cache_path)?;
+        let resolved = parse_e2s_with_phonemer(&cache_path, Some(&phonemer))?;
+        for (track_idx, note_id, phoneme) in collect_resolved_phonemes(project, &resolved) {
+            if let Some(note) = project.tracks.get_mut(track_idx)
+                .and_then(|track| track.notes.iter_mut().find(|note| note.id == note_id))
+            {
+                if !phoneme.trim().is_empty() {
+                    note.phoneme = phoneme;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn open_or_import_path(&mut self, path: &std::path::Path, ctx: &egui::Context) {
         let ext = path
             .extension()
@@ -1852,7 +1967,8 @@ impl StudioApp {
             .unwrap_or_default();
         match ext.as_str() {
             "mue2s" => match Project::import_mue2s(path) {
-                Ok(proj) => {
+                Ok(mut proj) => {
+                    let phoneme_warning = self.resolve_project_phonemes(&mut proj).err();
                     let count = proj.tracks.len();
                     self.push_undo();
                     self.project = proj;
@@ -1860,12 +1976,14 @@ impl StudioApp {
                     self.project_path = Some(path.to_path_buf());
                     self.piano.selected.clear();
                     self.piano.center_on_notes(&self.project);
-                    self.status_msg = format!("Imported MUE2S: {count} tracks · {:.1} BPM", self.project.bpm);
+                    self.status_msg = phoneme_warning.map(|e| format!("音素转换失败，保留原音素：{e}"))
+                        .unwrap_or_else(|| format!("Imported MUE2S: {count} tracks · {:.1} BPM", self.project.bpm));
                 }
                 Err(e) => self.status_msg = e,
             },
             "e2s" => match Project::import_e2s(path) {
-                Ok(proj) => {
+                Ok(mut proj) => {
+                    let phoneme_warning = self.resolve_project_phonemes(&mut proj).err();
                     let count = proj.active_track().notes.len();
                     self.push_undo();
                     self.project = proj;
@@ -1873,12 +1991,14 @@ impl StudioApp {
                     self.project_path = None;
                     self.piano.selected.clear();
                     self.piano.center_on_notes(&self.project);
-                    self.status_msg = format!("Imported E2S: {count} notes · {:.1} BPM", self.project.bpm);
+                    self.status_msg = phoneme_warning.map(|e| format!("音素转换失败，保留原音素：{e}"))
+                        .unwrap_or_else(|| format!("Imported E2S: {count} notes · {:.1} BPM", self.project.bpm));
                 }
                 Err(e) => self.status_msg = e,
             },
             "ust" | "mid" | "midi" => match import_score_via_cache(path) {
                 Ok(mut proj) => {
+                    let phoneme_warning = self.resolve_project_phonemes(&mut proj).err();
                     let default_singer = self
                         .project
                         .tracks
@@ -1902,11 +2022,12 @@ impl StudioApp {
                     self.piano.center_on_notes(&self.project);
                     let active_idx = self.project.active_track;
                     let _ = self.ensure_track_vb(active_idx);
-                    self.status_msg = format!(
-                        "Imported {} via E2S cache ({n_tracks} tracks, {n_notes} notes, {:.1} BPM)",
-                        path.extension().unwrap_or_default().to_string_lossy().to_ascii_uppercase(),
-                        self.project.bpm
-                    );
+                    self.status_msg = phoneme_warning.map(|e| format!("音素转换失败，保留原音素：{e}"))
+                        .unwrap_or_else(|| format!(
+                            "Imported {} via E2S cache ({n_tracks} tracks, {n_notes} notes, {:.1} BPM)",
+                            path.extension().unwrap_or_default().to_string_lossy().to_ascii_uppercase(),
+                            self.project.bpm
+                        ));
                 }
                 Err(e) => self.status_msg = e,
             },
@@ -1924,6 +2045,84 @@ impl StudioApp {
                 self.status_msg = format!("Unsupported file: {}", path.display());
             }
         }
+    }
+
+    fn import_score_as_tracks(&mut self, path: &Path) {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let imported = match ext.as_str() {
+            "mue2s" => Project::import_mue2s(path),
+            "e2s" => Project::import_e2s(path),
+            "ust" | "mid" | "midi" => import_score_via_cache(path),
+            _ => {
+                self.status_msg = format!("不支持导入的乐谱格式: .{ext}");
+                return;
+            }
+        };
+        let mut imported = match imported {
+            Ok(project) => project,
+            Err(error) => {
+                self.status_msg = error;
+                return;
+            }
+        };
+        let phoneme_warning = self.resolve_project_phonemes(&mut imported).err();
+        if imported.tracks.is_empty() {
+            self.status_msg = "导入的乐谱中没有可导入的音轨".into();
+            return;
+        }
+
+        let current_singer = self.project.active_track().singer_name.clone();
+        let default_singer = if current_singer.is_empty() {
+            self.voicebanks.first().map(|voicebank| voicebank.name.clone()).unwrap_or_default()
+        } else {
+            current_singer
+        };
+        let source_bpm = imported.bpm.max(1.0);
+        let target_bpm = self.project.bpm_at_tick(0).max(1.0);
+        let tick_scale = target_bpm / source_bpm;
+        let imported_tracks = std::mem::take(&mut imported.tracks);
+        self.push_undo();
+        let first_new_track = self.project.tracks.len();
+        let imported_name = path.file_stem().map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "导入音轨".into());
+        for (track_index, mut track) in imported_tracks.into_iter().enumerate() {
+            if track.singer_name.is_empty() {
+                track.singer_name = default_singer.clone();
+            }
+            if track_index == 0 && track.name.trim().is_empty() {
+                track.name = imported_name.clone();
+            }
+            for note in &mut track.notes {
+                note.id = self.project.alloc_note_id();
+                note.pos_tick = (note.pos_tick as f32 * tick_scale).round() as i64;
+                note.dur_tick = (note.dur_tick as f32 * tick_scale).round().max(1.0) as i64;
+            }
+            track.pitch_curve = std::mem::take(&mut track.pitch_curve).into_iter()
+                .map(|(tick, value)| ((tick as f32 * tick_scale).round() as i64, value))
+                .collect();
+            track.segment_cuts = track.segment_cuts.into_iter()
+                .map(|tick| (tick as f32 * tick_scale).round() as i64)
+                .collect();
+            track.color_idx = (self.project.tracks.len() + track.color_idx) % crate::project::TRACK_PALETTE.len();
+            self.project.tracks.push(track);
+        }
+        for audio in imported.audio_tracks {
+            let index = self.project.add_audio_track(Path::new(&audio.file_path));
+            let added = &mut self.project.audio_tracks[index];
+            added.name = audio.name;
+            added.offset_ms = audio.offset_ms;
+            added.volume_db = audio.volume_db;
+            added.pan = audio.pan;
+            added.mute = audio.mute;
+            added.solo = audio.solo;
+        }
+        self.project.active_track = first_new_track.min(self.project.tracks.len() - 1);
+        self.piano.selected.clear();
+        self.piano.center_on_notes(&self.project);
+        let _ = self.ensure_track_vb(self.project.active_track);
+        self.show_arrangement = true;
+        self.status_msg = phoneme_warning.map(|error| format!("已导入《{}》；音素转换失败：{error}", imported_name))
+            .unwrap_or_else(|| format!("已导入《{}》为新音轨", imported_name));
     }
 
     fn poll_async(&mut self, ctx: &egui::Context) {
@@ -2001,8 +2200,10 @@ impl StudioApp {
                     if job_id != self.neural_track_job { continue; }
                     let undo_snap = self.project.clone();
                     let mut changed = false;
-                    for (id, phoneme) in updates {
-                        if let Some(note) = self.project.active_track_mut().notes.iter_mut().find(|note| note.id == id) {
+                    for (track_idx, id, phoneme) in updates {
+                        if let Some(note) = self.project.tracks.get_mut(track_idx)
+                            .and_then(|track| track.notes.iter_mut().find(|note| note.id == id))
+                        {
                             if note.phoneme.trim().is_empty() && !phoneme.trim().is_empty() {
                                 note.phoneme = phoneme;
                                 changed = true;
@@ -2551,7 +2752,7 @@ impl StudioApp {
                                 .add_filter("Scores", &["e2s", "mue2s", "ust", "mid", "midi"])
                                 .pick_file()
                             {
-                                self.open_or_import_path(&p, ctx);
+                                self.import_score_as_tracks(&p);
                             }
                             ui.close_menu();
                         }

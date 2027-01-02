@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="shell" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#202832"/>
+      <stop offset="1" stop-color="#11161d"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#71e0d3"/>
+      <stop offset="1" stop-color="#3eabbc"/>
+    </linearGradient>
+  </defs>
+  <rect x="7" y="7" width="242" height="242" rx="54" fill="url(#shell)"/>
+  <rect x="8.5" y="8.5" width="239" height="239" rx="52.5" fill="none" stroke="#536473" stroke-opacity=".45" stroke-width="3"/>
+  <path d="M128 67H71V189H128M72 128H118" fill="none" stroke="#f3f7f8" stroke-width="17" stroke-linecap="round" stroke-linejoin="round"/>
+  <g fill="url(#wave)">
+    <rect x="151" y="104" width="13" height="48" rx="6.5"/>
+    <rect x="173" y="83" width="13" height="90" rx="6.5"/>
+    <rect x="195" y="61" width="13" height="134" rx="6.5"/>
+    <rect x="217" y="91" width="13" height="74" rx="6.5"/>
+  </g>
+  <circle cx="201.5" cy="213" r="7" fill="#f0a95a"/>
+</svg>
