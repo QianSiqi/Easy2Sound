@@ -3609,8 +3609,10 @@ impl StudioApp {
             let mut vd_v = ref_note.vibrato.depth_cents;
             let mut vfi_v = ref_note.vibrato.fade_in_pct;
             let mut vfo_v = ref_note.vibrato.fade_out_pct;
+            let mut vsh_v = ref_note.vibrato.shift_pct;
             let mut c_vfi = false;
             let mut c_vfo = false;
+            let mut c_vsh = false;
             let mut pitch_preset: Option<&'static str> = None;
 
             section_hdr(ui, tr(l, "VIB", "颤音", "ビブラート"));
@@ -3627,6 +3629,8 @@ impl StudioApp {
                 c_vfi = inline_slider_row(ui, tr(l, "In", "淡入", "入"), &mut vfi_v, 0.0..=50.0, s_fi, 15.0);
                 let s_fo = format!("{:.0}%", vfo_v);
                 c_vfo = inline_slider_row(ui, tr(l, "Out", "淡出", "出"), &mut vfo_v, 0.0..=50.0, s_fo, 15.0);
+                let s_sh = format!("{:.0}%", vsh_v);
+                c_vsh = inline_slider_row(ui, tr(l, "Phase", "相位", "位相"), &mut vsh_v, 0.0..=100.0, s_sh, 0.0);
             }
             ui.columns(3, |cols| {
                 if flat_choice_btn(&mut cols[0], tr(l, "Flat", "平直", "平"), false, theme_accent()) {
@@ -3692,7 +3696,7 @@ impl StudioApp {
                 }
             });
 
-            if c_vs || c_ve || c_vf || c_vd || c_vfi || c_vfo || pitch_preset.is_some() {
+            if c_vs || c_ve || c_vf || c_vd || c_vfi || c_vfo || c_vsh || pitch_preset.is_some() {
                 need_undo = true;
                 let sel = &self.piano.selected;
                 for n in &mut self.project.active_track_mut().notes {
@@ -3704,6 +3708,7 @@ impl StudioApp {
                         if c_vd { n.vibrato.depth_cents = vd_v; }
                         if c_vfi { n.vibrato.fade_in_pct = vfi_v; }
                         if c_vfo { n.vibrato.fade_out_pct = vfo_v; }
+                        if c_vsh { n.vibrato.shift_pct = vsh_v; }
                         match pitch_preset {
                             Some("flat") => n.pitch_points = Note::default_pitch_points(),
                             Some("up") => {
